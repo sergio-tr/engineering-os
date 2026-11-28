@@ -86,6 +86,7 @@ class CursorBridge:
             sandbox_gate=sandbox_gate,
             process_factory=default_cursor_injected_factory("success"),
             allow_real_podman=False,
+            workspace_root=self.workspace.root,
         )
 
     def status(self) -> Dict[str, Any]:

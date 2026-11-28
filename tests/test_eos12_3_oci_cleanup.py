@@ -8,6 +8,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 from engineering_os.infrastructure.runtime.oci.oci_process import SubprocessOciHandle
+from engineering_os.infrastructure.runtime.oci.podman_launch import (
+    ApprovedPodmanLaunch, LocalPodmanImage, PodmanRunSpec,
+)
 
 
 CONTAINER_ID = "a" * 64
@@ -17,7 +20,7 @@ EXISTS = ["podman", "container", "exists", CONTAINER_ID]
 
 class OciCleanupTests(unittest.TestCase):
     def start_fixture(self, cid=CONTAINER_ID):
-        proc = Mock(stdout=io.StringIO(), stderr=io.StringIO())
+        proc = Mock(stdout=io.BytesIO(), stderr=io.BytesIO(), stdin=None)
         proc.poll.return_value = 0
         proc.wait.return_value = 0
 
@@ -27,10 +30,14 @@ class OciCleanupTests(unittest.TestCase):
                 Path(argv[3]).write_text(cid + "\n", encoding="ascii")
             return proc
 
+        profile = PodmanRunSpec(
+            name="eos-cleanup-fixture", workload=("fixture",), user="65534:65534",
+            limits=("64m", "1", 8), workdir="/tmp", tmpfs=(),
+        )
+        image = LocalPodmanImage("b" * 64, None)
         with patch.object(subprocess, "Popen", side_effect=spawn):
             handle, argv = SubprocessOciHandle.start_podman(
-                ["podman", "run", "--name", "fixture", "image"],
-                container_name="fixture",
+                profile.argv(image.image_id), launch=ApprovedPodmanLaunch(profile, image),
             )
         return handle, Path(argv[3])
 

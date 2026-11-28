@@ -1,9 +1,11 @@
-"""Durable ACP session manager and evidence collector."""
+"""Durable ACP lifecycle and metadata-only audit events."""
 
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
-import uuid
+import hmac
+import json
+import secrets
 
 from engineering_os.domain.models import new_id, utc_now
 from engineering_os.infrastructure.acp.protocol.acp_protocol import (
@@ -19,27 +21,32 @@ from engineering_os.infrastructure.acp.transports.acp_transport import (
     AcpTransport,
     AcpTransportError,
 )
-from engineering_os.infrastructure.evidence import SYNTHETIC
 from engineering_os.infrastructure.persistence.sqlite import Repository
 
 
-class AcpEvidenceCollector:
-    def __init__(self) -> None:
-        self.refs: List[str] = []
-        self.chunks: List[str] = []
+_UPDATE_KINDS = {
+    "agent_message_chunk", "agent_thought_chunk", "tool_call",
+    "tool_call_update", "user_message_chunk", "plan",
+}
+_STOP_REASONS = {"end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"}
 
-    def note_chunk(self, text: str) -> None:
-        if text:
-            self.chunks.append(text)
 
-    def note_evidence(self, refs: List[str]) -> None:
-        self.refs.extend(refs)
+def _known_value(value: Any, allowed: set[str]) -> str:
+    return value if isinstance(value, str) and value in allowed else "other"
 
-    def finalize(self, session_id: str) -> List[str]:
-        out = list(self.refs)
-        if self.chunks:
-            out.append(f"acp-transcript:{session_id}:{len(self.chunks)}")
-        return out
+
+def _response(raw: Any, request_id: int) -> Optional[Dict[str, Any]]:
+    if raw is None:
+        return None
+    msg = parse_message(raw)
+    if not msg.is_response or ("result" in raw) == ("error" in raw):
+        raise AcpProtocolError("invalid_response")
+    if type(raw["id"]) is not int or raw["id"] != request_id:
+        raise AcpProtocolError("response_id_mismatch")
+    body = raw.get("error") if "error" in raw else raw.get("result")
+    if not isinstance(body, dict):
+        raise AcpProtocolError("invalid_response_body")
+    return raw
 
 
 class AcpSessionManager:
@@ -57,9 +64,10 @@ class AcpSessionManager:
         self.transport = transport
         self.permission_policy = permission_policy or AcpPermissionPolicy()
         self.sandbox_gate = sandbox_gate
-        self.pending: Dict[Any, str] = {}
         self.seen_event_keys: set[str] = set()
-        self.evidence = AcpEvidenceCollector()
+        self._peer_seen: set[bytes] = set()
+        self._dedupe_secret = secrets.token_bytes(32)
+        self._remote_sessions: Dict[str, str] = {}
 
     def create_session_record(
         self,
@@ -82,6 +90,7 @@ class AcpSessionManager:
             "TIMED_OUT",
         }:
             return existing
+        availability = self.transport.availability()
         record = {
             "session_id": new_id("acpsess"),
             "execution_id": execution_id,
@@ -97,7 +106,11 @@ class AcpSessionManager:
             "cancellation_state": None,
             "failure_reason": None,
             "evidence_refs": [],
-            "runtime_provenance": self.transport.availability().to_dict(),
+            "runtime_provenance": {
+                "backend": availability.backend,
+                "evidence_class": availability.evidence_class,
+                "available": availability.available,
+            },
             "created_at": utc_now(),
             "started_at": None,
             "completed_at": None,
@@ -122,13 +135,12 @@ class AcpSessionManager:
         *,
         dedupe_key: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        key = dedupe_key or f"{session['session_id']}:{event_type}:{payload}"
+        key = dedupe_key or f"{session['session_id']}:{event_type}"
         if key in self.seen_event_keys:
             return None
         # Also check durable duplicate markers.
-        if dedupe_key and self.repo.acp_event_exists(session["session_id"], dedupe_key):
+        if self.repo.acp_event_exists(session["session_id"], key):
             return None
-        self.seen_event_keys.add(key)
         seq = int(session.get("last_event_sequence") or 0) + 1
         event = self.repo.append_acp_event(
             {
@@ -137,15 +149,23 @@ class AcpSessionManager:
                 "execution_id": session["execution_id"],
                 "sequence": seq,
                 "event_type": event_type,
-                "dedupe_key": dedupe_key or key,
+                "dedupe_key": key,
                 "payload": payload,
                 "timestamp": utc_now(),
             }
         )
+        self.seen_event_keys.add(key)
         session["last_event_sequence"] = seq
         session["last_activity_at"] = utc_now()
         self.repo.update_acp_session(session)
         return event
+
+    def _request(self, method: str, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        message = make_request(method, params)
+        try:
+            return _response(self.transport.send(message), message["id"])
+        except (ValueError, TypeError, RecursionError, OSError):
+            raise AcpTransportError("invalid_peer_exchange") from None
 
     def run_to_completion(
         self,
@@ -165,59 +185,47 @@ class AcpSessionManager:
         session = self._transition(session, "INITIALIZING", started_at=utc_now())
         self._emit(session, "acp.initializing", {"backend": avail.backend})
 
+        phase = "initialize_failed"
         try:
-            init = self.transport.send(
-                make_request("initialize", initialize_params())
-            )
+            init = self._request("initialize", initialize_params())
             if not init or "error" in init:
-                raise AcpTransportError(
-                    (init or {}).get("error", {}).get("message", "initialize_failed"),
-                    code="initialize_failed",
-                )
-            negotiated = (init.get("result") or {}).get("protocolVersion")
-            if negotiated not in {1, session.get("protocol_version")}:
+                raise AcpTransportError("initialize_failed")
+            negotiated = init["result"].get("protocolVersion")
+            if type(negotiated) is not int or negotiated not in {1, session.get("protocol_version")}:
                 raise AcpProtocolError("protocol_negotiation_failed")
             session["protocol_version"] = negotiated
             self.repo.update_acp_session(session)
             self._drain(session)
 
-            auth = self.transport.send(
-                make_request("authenticate", {"methodId": "cursor_login"})
-            )
+            phase = "authenticate_failed"
+            auth = self._request("authenticate", {"methodId": "cursor_login"})
             if auth and "error" in auth:
-                raise AcpTransportError("authenticate_failed", code="authenticate_failed")
+                raise AcpTransportError("authenticate_failed")
             self._drain(session)
 
-            created = self.transport.send(
-                make_request("session/new", {"cwd": "/tmp/eos-synthetic", "mcpServers": []})
-            )
+            phase = "session_create_failed"
+            created = self._request("session/new", {"cwd": "/tmp/eos-synthetic", "mcpServers": []})
             if not created or "error" in created:
-                raise AcpTransportError("session_create_failed", code="session_fail")
-            remote_session = (created.get("result") or {}).get("sessionId")
+                raise AcpTransportError("session_create_failed")
+            remote_session = created["result"].get("sessionId")
+            if not isinstance(remote_session, str) or not 0 < len(remote_session) <= 512:
+                raise AcpProtocolError("invalid_session_id")
+            self._remote_sessions[session["session_id"]] = remote_session
             session["runtime_provenance"] = {
                 **(session.get("runtime_provenance") or {}),
-                "remote_session_id": remote_session,
-                "mode": mode,
+                "mode": _known_value(mode, {"SYNTHETIC", "CURSOR"}),
             }
             session = self._transition(session, "READY")
-            self._emit(
-                session,
-                "acp.session_ready",
-                {"remote_session_id": remote_session},
-                dedupe_key=f"{session['session_id']}:ready:{remote_session}",
-            )
+            self._emit(session, "acp.session_ready", {})
+            self._drain(session)
 
+            phase = "prompt_failed"
             session = self._transition(session, "RUNNING")
             self._emit(session, "acp.prompt_submitted", {"prompt_chars": len(prompt_text)})
-            prompt_resp = self.transport.send(
-                make_request(
-                    "session/prompt",
-                    {
-                        "sessionId": remote_session,
-                        "prompt": [{"type": "text", "text": prompt_text}],
-                    },
-                )
-            )
+            prompt_resp = self._request("session/prompt", {
+                "sessionId": remote_session,
+                "prompt": [{"type": "text", "text": prompt_text}],
+            })
             self._drain(session)
 
             # Handle permission requests that arrived before/without prompt response.
@@ -251,66 +259,42 @@ class AcpSessionManager:
                         self._emit(session, "acp.failed", {"reason": "permission_denied"})
                         return session
 
-            if prompt_resp and "error" in prompt_resp:
-                reason = prompt_resp["error"].get("message", "prompt_failed")
-                if "interrupted" in reason:
+            if prompt_resp is None:
+                raise AcpTransportError("missing_prompt_response")
+            if "error" in prompt_resp:
+                if prompt_resp["error"].get("code") == -32003:
                     session = self._transition(
-                        session, "INTERRUPTED", failure_reason=reason
+                        session, "INTERRUPTED", failure_reason="acp_interrupted",
                     )
-                    self._emit(session, "acp.interrupted", {"reason": reason})
-                    session = self._transition(session, "FAILED", failure_reason=reason)
-                else:
-                    session = self._transition(session, "FAILED", failure_reason=reason)
-                self._emit(session, "acp.failed", {"reason": reason})
-                return session
+                    self._emit(session, "acp.interrupted", {"reason": "acp_interrupted"})
+                    phase = "acp_interrupted"
+                raise AcpTransportError("prompt_failed")
 
-            result = (prompt_resp or {}).get("result") or {}
-            refs = list(result.get("evidence") or [])
-            self.evidence.note_evidence(refs)
-            final_refs = self.evidence.finalize(session["session_id"])
+            self.transport.finish_exchange()
+            final_refs = [f"acp-audit:{session['session_id']}"]
             session = self._transition(
-                session,
-                "COMPLETED",
-                completed_at=utc_now(),
-                evidence_refs=final_refs,
+                session, "COMPLETED", completed_at=utc_now(), evidence_refs=final_refs,
             )
             self._emit(
                 session,
                 "acp.completed",
                 {
-                    "stopReason": result.get("stopReason"),
+                    "stopReason": _known_value(prompt_resp["result"].get("stopReason"), _STOP_REASONS),
                     "evidence": final_refs,
-                    "mode": mode,
+                    "mode": _known_value(mode, {"SYNTHETIC", "CURSOR"}),
                 },
                 dedupe_key=f"{session['session_id']}:completed",
             )
-            # Duplicate completion is ignored
-            self._emit(
-                session,
-                "acp.completed",
-                {"stopReason": result.get("stopReason")},
-                dedupe_key=f"{session['session_id']}:completed",
-            )
             return session
-        except (AcpTransportError, AcpProtocolError) as exc:
-            if session["status"] in {"CREATED"}:
-                session = self._transition(session, "INITIALIZING")
-            if session["status"] in {"INITIALIZING"}:
-                session = self._transition(
-                    session, "FAILED", failure_reason=str(exc)
-                )
-            elif session["status"] in {"READY", "RUNNING", "BLOCKED", "INTERRUPTED"}:
-                if session["status"] == "READY":
-                    session = self._transition(session, "FAILED", failure_reason=str(exc))
-                elif session["status"] == "RUNNING":
-                    session = self._transition(session, "FAILED", failure_reason=str(exc))
-                elif session["status"] == "INTERRUPTED":
-                    session = self._transition(session, "FAILED", failure_reason=str(exc))
-                else:
-                    session = self._transition(session, "FAILED", failure_reason=str(exc))
-            self._emit(session, "acp.failed", {"reason": str(exc), "code": getattr(exc, "code", None)})
+        except (AcpTransportError, AcpProtocolError, OSError) as exc:
+            if isinstance(exc, AcpTransportError) and exc.code == "oci_output_failure":
+                phase = "oci_output_failure"
+            if session["status"] in {"INITIALIZING", "READY", "RUNNING", "BLOCKED", "INTERRUPTED"}:
+                session = self._transition(session, "FAILED", failure_reason=phase)
+            self._emit(session, "acp.failed", {"reason": phase})
             return session
         finally:
+            self._remote_sessions.pop(session["session_id"], None)
             try:
                 self.transport.close()
             except Exception:
@@ -323,7 +307,7 @@ class AcpSessionManager:
             if session["status"] in {"RUNNING", "INITIALIZING", "READY", "BLOCKED"}:
                 session = self._transition(session, "CANCEL_REQUESTED", cancellation_state="requested")
                 self._emit(session, "acp.cancel_requested", {"synthetic": synthetic})
-        remote = (session.get("runtime_provenance") or {}).get("remote_session_id")
+        remote = self._remote_sessions.get(session["session_id"])
         try:
             self.transport.send(
                 make_request("session/cancel", {"sessionId": remote})
@@ -346,42 +330,55 @@ class AcpSessionManager:
         for raw in self.transport.poll():
             self._consume_message(session, raw)
 
+    def _emit_peer_event(
+        self, session: Dict[str, Any], event_type: str, payload: Dict[str, Any],
+    ) -> None:
+        sequence = int(session.get("last_event_sequence") or 0) + 1
+        self._emit(
+            session, event_type, payload,
+            dedupe_key=f"{session['session_id']}:peer:{sequence}",
+        )
+
     def _consume_message(self, session: Dict[str, Any], raw: Dict[str, Any]) -> None:
-        msg = parse_message(raw)
-        if msg.is_notification and raw.get("method") == "session/update":
-            update = (raw.get("params") or {}).get("update") or {}
-            text = ""
-            content = update.get("content") or {}
-            if isinstance(content, dict):
-                text = str(content.get("text") or "")
-            self.evidence.note_chunk(text)
-            dedupe = f"{session['session_id']}:upd:{update.get('sessionUpdate')}:{text[:40]}"
-            self._emit(
-                session,
-                "acp.session_update",
-                {"update": update},
-                dedupe_key=dedupe,
-            )
+        try:
+            msg = parse_message(raw)
+            method = raw.get("method")
+            if (msg.is_request or msg.is_notification) and not isinstance(method, str):
+                raise AcpProtocolError("method_not_string")
+            candidate = dict(raw)
+            if msg.is_request and method == "session/request_permission":
+                # A repeated request ID is a replay even if its description changed.
+                candidate = {"method": method, "id": raw["id"]}
+            # Fingerprints are session-local and never written to durable storage.
+            canonical = json.dumps([session["session_id"], candidate], sort_keys=True)
+            fingerprint = hmac.digest(self._dedupe_secret, canonical.encode(), "sha256")
+        except (ValueError, TypeError, RecursionError, UnicodeError):
+            self._emit(session, "acp.malformed_message", {"reason": "invalid_peer_message"})
             return
-        if msg.is_request and raw.get("method") == "session/request_permission":
-            decision = self.permission_policy.decide(raw.get("params") or {})
-            self._emit(
-                session,
-                "acp.permission_request",
-                {"params": raw.get("params"), "decision": decision},
-                dedupe_key=f"{session['session_id']}:perm:{raw.get('id')}",
-            )
-            # Reply deny — never auto-approve.
+        duplicate = fingerprint in self._peer_seen
+        self._peer_seen.add(fingerprint)
+        if msg.is_notification and method == "session/update":
+            if not duplicate:
+                params = raw.get("params")
+                update = params.get("update") if isinstance(params, dict) else None
+                kind = update.get("sessionUpdate") if isinstance(update, dict) else None
+                self._emit_peer_event(
+                    session, "acp.session_update", {"kind": _known_value(kind, _UPDATE_KINDS)},
+                )
+            return
+        if msg.is_request and method == "session/request_permission":
+            params = raw.get("params")
+            decision = self.permission_policy.decide(params if isinstance(params, dict) else {})
+            if not duplicate:
+                outcome = decision.get("outcome", {}).get("outcome")
+                self._emit_peer_event(
+                    session, "acp.permission_request",
+                    {"outcome": _known_value(outcome, {"selected", "cancelled"})},
+                )
             self.transport.send(make_response(raw.get("id"), decision))
             return
-        if msg.is_response:
-            # Uncorrelated responses are ignored after validation.
-            return
-        # Unknown methods from peer
-        if msg.is_request or msg.is_notification:
-            self._emit(
-                session,
-                "acp.unknown_method",
-                {"method": raw.get("method")},
-                dedupe_key=f"{session['session_id']}:unk:{raw.get('method')}:{raw.get('id')}",
+        if (msg.is_request or msg.is_notification) and not duplicate:
+            self._emit_peer_event(
+                session, "acp.unknown_method",
+                {"kind": "request" if msg.is_request else "notification"},
             )

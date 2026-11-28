@@ -14,8 +14,8 @@ from typing import Any, Callable, Dict, List, Optional
 import hashlib
 import json
 import os
-import subprocess
 
+from engineering_os.infrastructure.runtime.oci.podman_launch import PodmanLaunchError, inspect_podman_image, validate_image_operand
 from engineering_os.domain.models import utc_now
 from engineering_os.infrastructure.runtime.cursor.cursor_runtime import PROFILE_PATH, load_image_profile
 from engineering_os.infrastructure.evidence import ERROR, SYNTHETIC, UNAVAILABLE
@@ -230,85 +230,31 @@ def inspect_local_image(
     """Inspect a local OCI image. Does not pull. Distinguishes Id vs Digest."""
     profile = load_image_profile()
     ref = image_ref or str(profile.get("expected_image_ref") or "")
-    if inspect_runner is not None:
-        info = inspect_runner(ref)
-        # Allow either already-normalized or raw podman inspect-shaped payloads.
-        if info.get("local_image_id") or info.get("inspected") is True and "Id" not in info and "ID" not in info:
-            info.setdefault("image_ref", ref)
-            info.setdefault("inspected", True)
-            info.setdefault("pulled", False)
-            info.setdefault("evidence_class", "HOST_VERIFIED")
-            return info
-        image_id = info.get("local_image_id") or info.get("Id") or info.get("ID")
-        digest = info.get("registry_digest") or info.get("Digest")
-        if not digest:
-            digests = info.get("RepoDigests") or []
-            if isinstance(digests, list) and digests:
-                first = str(digests[0])
-                digest = first.split("@", 1)[-1] if "@" in first else first
-        return {
-            "image_ref": ref,
-            "inspected": True,
-            "pulled": False,
-            "local_image_id": image_id,
-            "registry_digest": digest if digest and str(digest).startswith("sha256:") else None,
-            "repo_digests": info.get("RepoDigests") or [],
-            "architecture": info.get("Architecture") or info.get("architecture"),
-            "os": info.get("Os") or info.get("os"),
-            "created": info.get("Created"),
-            "size": info.get("Size"),
-            "labels": info.get("Labels") or {},
-            "identity_note": (
-                "local_image_id is an immutable local store identity; "
-                "registry_digest may be absent for locally-built images without push"
-            ),
-            "evidence_class": "HOST_VERIFIED",
-            "user_supplied_checksum_trusted": False,
-        }
     try:
-        proc = subprocess.run(
-            ["podman", "image", "inspect", "--format", "json", ref],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
-        )
-    except Exception as exc:  # noqa: BLE001
-        return {
-            "image_ref": ref,
-            "inspected": False,
-            "pulled": False,
-            "error": str(exc),
-            "evidence_class": UNAVAILABLE,
-        }
-    if proc.returncode != 0:
-        return {
-            "image_ref": ref,
-            "inspected": False,
-            "pulled": False,
-            "error": (proc.stderr or proc.stdout or "inspect_failed").strip()[:500],
-            "evidence_class": UNAVAILABLE,
-        }
+        validate_image_operand(ref)
+    except PodmanLaunchError:
+        return {"inspected": False, "pulled": False, "error": "invalid_image_operand",
+                "evidence_class": ERROR}
     try:
-        payload = json.loads(proc.stdout)
-        info = payload[0] if isinstance(payload, list) and payload else payload
-    except json.JSONDecodeError as exc:
+        info = inspect_runner(ref) if inspect_runner is not None else inspect_podman_image(ref)
+    except PodmanLaunchError as exc:
         return {
-            "image_ref": ref,
-            "inspected": False,
-            "pulled": False,
-            "error": f"bad_json:{exc}",
-            "evidence_class": ERROR,
+            "image_ref": ref, "inspected": False, "pulled": False,
+            "error": str(exc), "evidence_class": UNAVAILABLE,
         }
-    image_id = info.get("Id") or info.get("ID")
-    digest = info.get("Digest")
+    if not isinstance(info, dict):
+        return {"image_ref": ref, "inspected": False, "pulled": False,
+                "error": "local_image_inspection_invalid", "evidence_class": ERROR}
+    if inspect_runner is not None and "inspected" in info and "local_image_id" in info:
+        return {**info, "image_ref": ref, "pulled": False}
+    image_id = info.get("local_image_id") or info.get("Id") or info.get("ID")
+    digest = info.get("registry_digest") or info.get("Digest")
     if not digest:
         digests = info.get("Digest") or info.get("RepoDigests") or []
         if isinstance(digests, list) and digests:
             # RepoDigests look like localhost/name@sha256:...
             first = str(digests[0])
             digest = first.split("@", 1)[-1] if "@" in first else first
-    arch = info.get("Architecture") or (info.get("Os") and None)
     return {
         "image_ref": ref,
         "inspected": True,

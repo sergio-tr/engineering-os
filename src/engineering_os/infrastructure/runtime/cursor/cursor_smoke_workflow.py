@@ -12,6 +12,7 @@ from engineering_os.domain.models import new_id, utc_now
 from engineering_os.infrastructure.acp.sessions.acp_session import AcpSessionManager
 from engineering_os.infrastructure.network.broker.broker_runtime import (
     BrokerRuntime,
+    broker_cleanup_public,
     cursor_proxy_env,
     proxy_compatibility_matrix,
 )
@@ -38,7 +39,9 @@ from engineering_os.infrastructure.security.authorization.runtime_authorization 
     RuntimeAuthorizationVerifier,
 )
 from engineering_os.infrastructure.persistence.sqlite import Repository
-from engineering_os.infrastructure.runtime.cursor.workspace_prep import WorkspacePreparer
+from engineering_os.infrastructure.runtime.cursor.workspace_prep import (
+    WorkspacePrepError, WorkspacePreparer, WorkspaceSpec, verify_workspace_binding,
+)
 
 
 SMOKE_PROMPT = (
@@ -74,6 +77,8 @@ class CursorSmokeWorkflow:
             sandbox_gate=sandbox_gate,
             process_factory=default_cursor_injected_factory("success"),
             allow_real_podman=False,
+            workspace_root=self.workspace.root,
+            broker_runtime=self.broker_runtime,
         )
 
     def dry_run(self) -> Dict[str, Any]:
@@ -117,70 +122,89 @@ class CursorSmokeWorkflow:
                 "runtime_authorization_required", code="auth_required"
             )
 
-        # Write README into disposable workspace (not credentials).
         from pathlib import Path
+        from tempfile import NamedTemporaryFile
 
-        ws = Path(workspace_host_path)
-        ws.mkdir(parents=True, exist_ok=True)
-        (ws / "README.md").write_text(readme_text, encoding="utf-8")
-
-        broker_instance = self.broker_runtime.start(execution_id=execution_id)
-        self.launcher.network = UdsBrokerEgressPolicy(
-            broker_ready=True,
-            broker_socket_path=broker_instance.socket_path,
-        )
-        cmd = self.runtime.command()
-        req = CursorLaunchRequest(
-            execution_id=execution_id,
-            project_id=project_id,
-            task_id=task_id,
-            workspace_id=workspace_id,
-            workspace_host_path=workspace_host_path,
-            image_ref=str(
-                self.runtime.profile.get("expected_image_ref")
-                or "localhost/eos-cursor-acp-runtime:eos10"
-            ),
-            image_digest=self.runtime.image_digest or "",
-            acp_argv=cmd.argv,
-            network_mode="none",
-            credential_provider_id=self.credentials.provider_id,
-            network_policy_id="uds-broker-network-none",
-            broker_socket_host_path=broker_instance.socket_path,
-            relay_host_path=broker_instance.relay_path,
-            deny_untrusted_tools=True,
-            smoke_mode="ask",
-        )
-
-        started = self.launcher.launch(
-            req,
-            authorization=authorization,
-            execute=True,
-            allow_phase_b=allow_phase_b,
-            owner_authorize_runtime_execution=owner_authorize_runtime_execution,
-            dry_run=False,
-        )
-        handle = self.launcher.last_handle
-        assert handle is not None
-        transport = OciAcpStdioTransport(
-            handle,
-            evidence_class=started["evidence_class"],
-            backend_label="cursor-acp-oci",
-            agent_id="cursor",
-            live_cursor=started.get("live_cursor_acp", False),
-        )
-        manager = AcpSessionManager(
-            self.repo, transport, sandbox_gate=self.sandbox_gate
-        )
-        session = manager.create_session_record(
-            execution_id=execution_id,
-            project_id=project_id,
-            task_id=task_id,
-            agent_id="cursor",
-            backend="cursor-acp-smoke",
-            transport_type=transport.name,
-            correlation_id=execution_id,
-        )
         try:
+            ws = verify_workspace_binding(
+                WorkspaceSpec(workspace_id, execution_id, project_id, workspace_host_path),
+                root=self.workspace.root,
+            )
+        except WorkspacePrepError as exc:
+            raise AuthorizationError(str(exc), code="workspace_binding") from exc
+        broker_instance = self.broker_runtime.start(execution_id=execution_id)
+        try:
+            self.launcher.network = UdsBrokerEgressPolicy(
+                broker_ready=True,
+                broker_socket_path=broker_instance.socket_path,
+            )
+            cmd = self.runtime.command()
+            req = CursorLaunchRequest(
+                execution_id=execution_id,
+                project_id=project_id,
+                task_id=task_id,
+                workspace_id=workspace_id,
+                workspace_host_path=workspace_host_path,
+                image_ref=str(
+                    self.runtime.profile.get("expected_image_ref")
+                    or "localhost/eos-cursor-acp-runtime:eos10"
+                ),
+                image_digest=self.runtime.image_digest or "",
+                acp_argv=cmd.argv,
+                network_mode="none",
+                credential_provider_id=self.credentials.provider_id,
+                network_policy_id="uds-broker-network-none",
+                broker_socket_host_path=broker_instance.socket_path,
+                relay_host_path=broker_instance.relay_path,
+                deny_untrusted_tools=True,
+                smoke_mode="ask",
+            )
+
+            started = self.launcher.launch(
+                req,
+                authorization=authorization,
+                execute=True,
+                allow_phase_b=allow_phase_b,
+                owner_authorize_runtime_execution=owner_authorize_runtime_execution,
+                dry_run=False,
+            )
+        except Exception:
+            self.broker_runtime.stop(execution_id)
+            raise
+        transport = None
+        try:
+            handle = self.launcher.last_handle
+            assert handle is not None
+            transport = OciAcpStdioTransport(
+                handle,
+                evidence_class=started["evidence_class"],
+                backend_label="cursor-acp-oci",
+                agent_id="cursor",
+                live_cursor=started.get("live_cursor_acp", False),
+            )
+            manager = AcpSessionManager(
+                self.repo, transport, sandbox_gate=self.sandbox_gate
+            )
+            session = manager.create_session_record(
+                execution_id=execution_id,
+                project_id=project_id,
+                task_id=task_id,
+                agent_id="cursor",
+                backend="cursor-acp-smoke",
+                transport_type=transport.name,
+                correlation_id=execution_id,
+            )
+            # The launch has verified authorization. Replace the fixture atomically
+            # so an existing README symlink cannot redirect a host write.
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=ws, delete=False) as stream:
+                draft = Path(stream.name)
+                try:
+                    stream.write(readme_text)
+                    stream.flush()
+                    draft.chmod(0o644)
+                    draft.replace(ws / "README.md")
+                finally:
+                    draft.unlink(missing_ok=True)
             session = manager.run_to_completion(
                 session,
                 prompt_text=SMOKE_PROMPT,
@@ -188,14 +212,23 @@ class CursorSmokeWorkflow:
             )
             transport.mark_protocol_completed(session.get("status") == "COMPLETED")
         finally:
-            transport.close()
-            if self.launcher.last_lease:
-                self.credentials.revoke(self.launcher.last_lease)
-            broker_cleanup = self.broker_runtime.stop(execution_id)
-            if self.auth_verifier:
-                self.auth_verifier.release_inflight(execution_id)
+            try:
+                if transport is not None:
+                    transport.close()
+                if self.launcher.last_lease:
+                    self.credentials.revoke(self.launcher.last_lease)
+            finally:
+                try:
+                    broker_cleanup = broker_cleanup_public(self.broker_runtime.stop(execution_id))
+                except Exception:
+                    broker_cleanup = broker_cleanup_public({"shutdown_error": "broker_shutdown_failed"})
+                finally:
+                    if self.auth_verifier:
+                        self.auth_verifier.release_inflight(execution_id)
 
         outcome = transport.close_outcome()
+        broker_ok = broker_cleanup["cleanup_verified"] and not broker_cleanup["evidence_overflow"]
+        smoke_ok = broker_ok and outcome.get("protocol_completed") is True and outcome.get("cleanup_verified") is True
         evidence = {
             "cursor_version": self.runtime.cursor_version,
             "acp_protocol_version": 1,
@@ -226,7 +259,12 @@ class CursorSmokeWorkflow:
 
         # Persist preparation-like record via cursor preparations table if present.
         return {
-            "action": "smoke_executed",
+            "action": "smoke_executed" if smoke_ok else "smoke_failed",
+            "status": "COMPLETED" if smoke_ok else "FAILED",
+            "failure_reason": (
+                None if smoke_ok else broker_cleanup["shutdown_error"] if not broker_cleanup["cleanup_verified"]
+                else "broker_evidence_incomplete" if not broker_ok else "oci_smoke_incomplete"
+            ),
             "executed": True,
             "session": session,
             "lifecycle": outcome,

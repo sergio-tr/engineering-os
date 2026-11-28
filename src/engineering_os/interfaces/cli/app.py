@@ -563,17 +563,16 @@ def cmd_cursor(args: argparse.Namespace) -> int:
         try:
             execute = bool(getattr(args, "execute", False))
             dry_run = bool(getattr(args, "dry_run", False)) or not execute
-            _print(
-                plane.cursor_smoke(
-                    dry_run=dry_run,
-                    execute=execute,
-                    allow_phase_b=bool(getattr(args, "allow_phase_b", False)),
-                    owner_authorize_runtime_execution=bool(
-                        getattr(args, "owner_authorize_runtime_execution", False)
-                    ),
-                )
+            result = plane.cursor_smoke(
+                dry_run=dry_run,
+                execute=execute,
+                allow_phase_b=bool(getattr(args, "allow_phase_b", False)),
+                owner_authorize_runtime_execution=bool(
+                    getattr(args, "owner_authorize_runtime_execution", False)
+                ),
             )
-            return 0
+            _print(result)
+            return 1 if result.get("status") == "FAILED" else 0
         finally:
             plane.close()
 

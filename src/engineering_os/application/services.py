@@ -89,7 +89,6 @@ from engineering_os.infrastructure.runtime.oci.podman_executor import (
     default_injected_factory,
     probe_podman_runtime,
     require_owner_execution_gates,
-    resolve_local_fixture_image,
     sha256_text,
 )
 from engineering_os.infrastructure.integrations.openclaw.openclaw_adapter import OpenClawCoordinatorAdapter
@@ -1979,7 +1978,6 @@ class ControlPlane:
         if image_ref in {"localhost/alpine:eos-fixture", "", None}:
             image_ref = (
                 probe.get("image_ref")
-                or resolve_local_fixture_image()
                 or "localhost/alpine:eos-fixture"
             )
         if owner_real:
@@ -2121,9 +2119,7 @@ class ControlPlane:
                 transport.termination_reason = cleanup.get(
                     "termination_reason", result.termination_reason
                 )
-                transport.cleanup_verified = bool(
-                    cleanup.get("cleanup_verified", cleanup.get("cleaned_up"))
-                )
+                transport.cleanup_verified = cleanup.get("cleanup_verified") is True
 
         protocol_completed = session.get("status") == "COMPLETED"
         process_exited_cleanly = bool(
@@ -2132,9 +2128,7 @@ class ControlPlane:
         termination_reason = cleanup.get(
             "termination_reason", result.termination_reason
         )
-        cleanup_verified = bool(
-            cleanup.get("cleanup_verified", cleanup.get("cleaned_up"))
-        )
+        cleanup_verified = cleanup.get("cleanup_verified") is True
         exit_code = cleanup.get("exit_code", result.returncode)
 
         run["acp_session_id"] = session["session_id"]
@@ -2150,11 +2144,11 @@ class ControlPlane:
             "cleanup_verified": cleanup_verified,
             "exit_code": exit_code,
         }
-        run["cleanup_status"] = "ok" if cleanup.get("cleaned_up") else "failed"
+        run["cleanup_status"] = "ok" if cleanup_verified else "failed"
         run["host_observations"] = {
             **run["host_observations"],
             "cleanup": cleanup,
-            "stderr_bytes": len(handle.stderr_text.encode("utf-8")),
+            "stderr_bytes": handle.stderr_bytes,
             "lifecycle": {
                 "protocol_completed": protocol_completed,
                 "process_exited_cleanly": process_exited_cleanly,
