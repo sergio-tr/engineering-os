@@ -17,14 +17,16 @@ This module does not open real network connections during automated tests when
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import errno
 import os
+import re
+from itertools import islice
 import select
 import socket
-import socketserver
 import tempfile
 import threading
 import time
@@ -36,6 +38,17 @@ from engineering_os.infrastructure.network.policy.egress_enforcer import (
     is_private_or_link_local,
 )
 from engineering_os.infrastructure.evidence import ERROR, SYNTHETIC, UNAVAILABLE
+from engineering_os.infrastructure.network.broker.broker_lifecycle import BrokerConnection, BrokerListener
+from engineering_os.infrastructure.network.broker.broker_records import BrokerEvidenceBudget, BrokerRecords
+
+
+_MAX_RESOLVED_ADDRESSES = 32
+_CLIENT_REQUEST_ID = re.compile(r"req-[A-Za-z0-9-]{1,44}")
+_MAX_EVIDENCE_STRING = 512
+
+
+class _RequestTooLarge(ValueError):
+    pass
 
 
 # Broker lifecycle event codes (EOS-12.2).
@@ -130,10 +143,14 @@ def live_open_upstream(
     if not pinned:
         return None, "no_pinned_addrs"
     last_err = "connect_failed"
+    deadline = time.monotonic() + timeout
     for addr in pinned:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         family = "ipv6" if ":" in addr else "ipv4"
         try:
-            sock = socket.create_connection((addr, int(port)), timeout=timeout)
+            sock = socket.create_connection((addr, int(port)), timeout=remaining)
             return sock, f"connected:{family}:{addr}"
         except OSError as exc:
             last_err = f"{family}:{classify_connect_error(exc)}:{addr}"
@@ -172,6 +189,8 @@ def forward_bidirectional(
     deadline_seconds: float,
     max_bytes: int,
     chunk_size: int = 65536,
+    cancelled: Optional[Callable[[], bool]] = None,
+    close_sockets: bool = True,
 ) -> Dict[str, Any]:
     """Bounded bidirectional byte relay until EOF, cancel, deadline or limit."""
     left.setblocking(False)
@@ -186,14 +205,18 @@ def forward_bidirectional(
     reason = "ok"
     try:
         while reason == "ok":
-            if time.monotonic() - started >= deadline_seconds:
+            if cancelled is not None and cancelled():
+                reason = "broker_stopped"
+                break
+            remaining = deadline_seconds - (time.monotonic() - started)
+            if remaining <= 0:
                 reason = "deadline_exceeded"
                 break
             if transferred >= max_bytes:
                 reason = "byte_limit_exceeded"
                 break
             readable, _, exceptional = select.select(
-                [left, right], [], [left, right], 1.0
+                [left, right], [], [left, right], min(0.05, remaining)
             )
             if exceptional:
                 reason = "socket_exception"
@@ -224,7 +247,7 @@ def forward_bidirectional(
                 transferred += len(data)
                 directional_bytes[direction] += len(data)
     finally:
-        for sock in (left, right):
+        for sock in (left, right) if close_sockets else ():
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -277,6 +300,10 @@ class TrustedEgressBroker:
         max_tunnel_bytes: int = 4 * 1024 * 1024,
         max_connections: int = 32,
         socket_path: Optional[str] = None,
+        max_request_bytes: int = 64 * 1024,
+        header_timeout_seconds: float = 3.0,
+        shutdown_seconds: float = 2.0,
+        evidence_budget: BrokerEvidenceBudget = BrokerEvidenceBudget(),
     ) -> None:
         self.allowed = {
             d.lower() for d in (allowed_destinations or DEFAULT_CURSOR_DESTINATIONS)
@@ -291,14 +318,19 @@ class TrustedEgressBroker:
         self.max_tunnel_bytes = max_tunnel_bytes
         self.max_connections = max_connections
         self.socket_path = socket_path
-        self._observations: List[Dict[str, Any]] = []
-        self._tunnel_stats: List[Dict[str, Any]] = []
-        self._events: List[Dict[str, Any]] = []
+        self.max_request_bytes = max_request_bytes
+        self.header_timeout_seconds = header_timeout_seconds
+        self._records = BrokerRecords(evidence_budget)
         self._lock = threading.RLock()
-        self._server: Optional[socketserver.ThreadingUnixStreamServer] = None
-        self._thread: Optional[threading.Thread] = None
-        self._active = 0
-        self._crashed = False
+        self._lifecycle = BrokerListener(
+            capacity=max_connections,
+            handler_seconds=header_timeout_seconds + connect_timeout_seconds + tunnel_deadline_seconds,
+            shutdown_seconds=shutdown_seconds,
+        )
+
+    @property
+    def _crashed(self) -> bool:
+        return self._lifecycle.cancelled.is_set()
 
     def readiness(self) -> Dict[str, Any]:
         return {
@@ -315,7 +347,7 @@ class TrustedEgressBroker:
             "allowed_destinations": sorted(self.allowed),
             "allowed_ports": sorted(self.allowed_ports),
             "socket_path_configured": bool(self.socket_path),
-            "socket_listening": bool(self._server is not None),
+            "socket_listening": self._lifecycle.listening,
             "max_connections": self.max_connections,
             "connect_timeout_seconds": self.connect_timeout_seconds,
             "tunnel_deadline_seconds": self.tunnel_deadline_seconds,
@@ -332,6 +364,9 @@ class TrustedEgressBroker:
         }
 
     def evaluate_destination(self, host: str, port: int = 443) -> BrokerDecision:
+        if len(host) > 253:
+            self._overflow("broker_request_field_limit")
+            return BrokerDecision(False, "", port, "broker_request_field_limit")
         raw = host.lower().strip()
         if raw.startswith("[") and "]" in raw:
             host_l = raw[1 : raw.index("]")]
@@ -358,11 +393,14 @@ class TrustedEgressBroker:
             resolved: List[str] = []
             if self.resolve_fn is not None:
                 try:
-                    resolved = list(self.resolve_fn(host_l))
-                except Exception as exc:  # noqa: BLE001
-                    decision = BrokerDecision(
-                        False, host_l, port, f"dns_failed:{exc}", resolved
-                    )
+                    resolved = list(islice(self.resolve_fn(host_l), _MAX_RESOLVED_ADDRESSES + 1))
+                    if (len(resolved) > _MAX_RESOLVED_ADDRESSES
+                            or any(not isinstance(addr, str) or len(addr) > 45 or not is_ip_literal(addr)
+                                   for addr in resolved)):
+                        self._overflow("broker_resolution_limit")
+                        return BrokerDecision(False, host_l, port, "broker_resolution_limit")
+                except Exception:  # noqa: BLE001
+                    decision = BrokerDecision(False, host_l, port, "dns_failed")
                     self._observe(decision)
                     return decision
                 if not resolved:
@@ -390,13 +428,22 @@ class TrustedEgressBroker:
                 True, host_l, port, "allowlisted_via_broker", resolved
             )
         self._observe(decision)
+        if decision.allowed and self._crashed:
+            return BrokerDecision(False, host_l, port, "broker_crashed")
         return decision
 
-    def _observe(self, decision: BrokerDecision) -> None:
+    def _overflow(self, reason: str) -> None:
         with self._lock:
-            self._observations.append(
-                {**decision.to_dict(), "observed_at": utc_now()}
-            )
+            self._records.overflow = self._records.overflow or reason
+            self._lifecycle.cancelled.set()
+
+    def _record(self, collection: str, row: Dict[str, Any]) -> None:
+        with self._lock:
+            if not self._records.append(collection, row):
+                self._lifecycle.cancelled.set()
+
+    def _observe(self, decision: BrokerDecision) -> None:
+        self._record("observations", {**decision.to_dict(), "observed_at": utc_now()})
 
     def emit_event(
         self,
@@ -408,33 +455,42 @@ class TrustedEgressBroker:
         ok: bool = True,
         detail: str = "",
     ) -> None:
+        if any(len(value) > _MAX_EVIDENCE_STRING for value in (code, request_id, host, detail)):
+            self._overflow("broker_request_field_limit")
+            return
+        self._record("tunnel_events", {
+            "code": code, "request_id": request_id, "host": host, "port": port,
+            "ok": ok, "detail": detail, "observed_at": utc_now(),
+        })
+
+    def _snapshot(self, collection: str) -> List[Dict[str, Any]]:
         with self._lock:
-            self._events.append(
-                {
-                    "code": code,
-                    "request_id": request_id,
-                    "host": host,
-                    "port": port,
-                    "ok": ok,
-                    "detail": detail[:240],
-                    "observed_at": utc_now(),
-                }
-            )
+            return deepcopy(self._records.rows[collection])
 
     def observations(self) -> List[Dict[str, Any]]:
-        with self._lock:
-            return list(self._observations)
+        return self._snapshot("observations")
 
     def tunnel_stats(self) -> List[Dict[str, Any]]:
-        with self._lock:
-            return list(self._tunnel_stats)
+        return self._snapshot("tunnel_stats")
 
     def tunnel_events(self) -> List[Dict[str, Any]]:
+        return self._snapshot("tunnel_events")
+
+    def evidence_status(self) -> Dict[str, Any]:
+        submissions, submission_overflow = self._lifecycle.admission_status()
         with self._lock:
-            return list(self._events)
+            reason = self._records.overflow or ("broker_submission_limit" if submission_overflow else None)
+            return {
+                "evidence_overflow": reason is not None,
+                "overflow_reason": reason,
+                "admission_count": submissions,
+                "evidence_bytes": self._records.bytes,
+                **{f"{name}_count": len(rows) for name, rows in self._records.rows.items()},
+            }
 
     def mark_crashed(self) -> None:
-        self._crashed = True
+        self._lifecycle.cancelled.set()
+        self._lifecycle.interrupt_sockets()
 
     def probe_plan(self) -> Dict[str, Any]:
         """Offline dry-run plan of Owner network verification cases."""
@@ -514,114 +570,83 @@ class TrustedEgressBroker:
             base = Path(tempfile.mkdtemp(prefix="eos-egress-"))
             path = str(base / "broker.sock")
         self.socket_path = path
-        if Path(path).exists():
-            Path(path).unlink()
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        broker = self
-
-        class Handler(socketserver.BaseRequestHandler):
-            def handle(self) -> None:  # type: ignore[override]
-                # Raw sockets only — buffered StreamRequestHandler would hide
-                # post-CONNECT bytes from the bidirectional tunnel.
-                broker._handle_client(self.request)
-
-        class Server(socketserver.ThreadingUnixStreamServer):
-            daemon_threads = True
-            allow_reuse_address = True
-
-        self._server = Server(path, Handler)
-        os.chmod(path, 0o600)
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
+        self._lifecycle.start(path, self._serve_client)
         return path
 
-    def stop(self) -> None:
-        if self._server:
-            self._server.shutdown()
-            self._server.server_close()
-            self._server = None
-        if self.socket_path and Path(self.socket_path).exists():
-            try:
-                Path(self.socket_path).unlink()
-            except OSError:
-                pass
+    def stop(self, *, remove_artifacts: Optional[Callable[[], bool]] = None) -> Dict[str, Any]:
+        return self._lifecycle.stop(remove_artifacts=remove_artifacts)
 
-    @staticmethod
-    def _recv_line(sock: socket.socket, *, limit: int = 65536) -> bytes:
-        buf = bytearray()
-        while len(buf) < limit:
-            chunk = sock.recv(1)
-            if not chunk:
-                break
-            buf.extend(chunk)
-            if buf.endswith(b"\n"):
-                break
-        return bytes(buf)
+    def _read_headers(self, conn: BrokerConnection) -> Optional[list[bytes]]:
+        deadline = min(conn.deadline, time.monotonic() + self.header_timeout_seconds)
+        data = bytearray()
+        while not self._crashed:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            if len(data) >= self.max_request_bytes:
+                raise _RequestTooLarge
+            conn.client.settimeout(remaining)
+            # Leave following tunnel bytes in the socket rather than buffering them.
+            byte = conn.client.recv(1)
+            if not byte:
+                return None
+            data.extend(byte)
+            if data.endswith(b"\r\n\r\n") or data.endswith(b"\n\n"):
+                return bytes(data).splitlines()
+        return None
 
     def _handle_client(self, client_sock: socket.socket) -> None:
-        upstream: Optional[socket.socket] = None
-        # Broker-generated correlation id (client X-EOS-Request-Id is advisory only).
+        """In-process socket-pair entry used by transport tests."""
+        deadline = time.monotonic() + self.header_timeout_seconds + self.connect_timeout_seconds + self.tunnel_deadline_seconds
+        conn = BrokerConnection(client_sock, deadline)
+        self._lifecycle._work(conn, self._serve_client)
+
+    def _serve_client(self, conn: BrokerConnection) -> None:
+        client_sock = conn.client
         request_id = new_id("breq")
         client_req_id = ""
 
         def reply(payload: bytes) -> None:
-            client_sock.sendall(payload)
+            if not self._crashed:
+                client_sock.settimeout(max(0.001, min(0.25, conn.deadline - time.monotonic())))
+                client_sock.sendall(payload)
 
-        with self._lock:
-            if self._active >= self.max_connections:
-                reply(b"HTTP/1.1 503 Busy\r\n\r\n")
-                return
-            self._active += 1
         try:
-            if self._crashed:
-                reply(b"HTTP/1.1 503 Broker Down\r\n\r\n")
+            headers = self._read_headers(conn)
+            if not headers:
                 return
-            line = self._recv_line(client_sock).decode("utf-8", errors="replace").strip()
-            if not line:
-                return
-            parts = line.split()
-            if len(parts) < 2:
+            parts = headers[0].decode("ascii").split()
+            if len(parts) != 3 or parts[2] not in {"HTTP/1.0", "HTTP/1.1"}:
                 reply(b"HTTP/1.1 400 Bad Request\r\n\r\n")
                 return
-            method, target = parts[0].upper(), parts[1]
-            # Drain headers (raw) so the tunnel owns the socket cleanly.
-            while True:
-                hdr = self._recv_line(client_sock)
-                if not hdr or hdr in (b"\r\n", b"\n"):
-                    break
-                hdr_s = hdr.decode("utf-8", errors="replace")
-                if hdr_s.lower().startswith("x-eos-request-id:"):
-                    # Recorded for correlation only — never used as authorization.
-                    client_req_id = hdr_s.split(":", 1)[1].strip()[:80]
+            method, target, _ = parts
+            for header in headers[1:]:
+                name, sep, value = header.partition(b":")
+                if sep and name.lower() == b"x-eos-request-id":
+                    value = value.strip()
+                    if len(value) > 48:
+                        raise _RequestTooLarge
+                    if client_req_id or not _CLIENT_REQUEST_ID.fullmatch(value.decode("ascii")):
+                        reply(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                        return
+                    client_req_id = value.decode("ascii")
 
-            # Fail closed: only CONNECT tunnels are supported for HTTPS egress.
             if method != "CONNECT":
-                reply(
-                    b"HTTP/1.1 405 Method Not Allowed\r\n"
-                    b"Allow: CONNECT\r\n"
-                    b"X-EOS-Deny: unsupported_proxy_method\r\n\r\n"
-                )
+                reply(b"HTTP/1.1 405 Method Not Allowed\r\nAllow: CONNECT\r\n\r\n")
                 return
 
-            host = ""
-            port = 443
-            if target.startswith("[") and "]:" in target:
-                bracket, port_s = target.rsplit("]:", 1)
-                host = bracket[1:]
-                try:
-                    port = int(port_s)
-                except ValueError:
-                    reply(b"HTTP/1.1 400 Bad Port\r\n\r\n")
-                    return
-            elif target.count(":") == 1 and not target.startswith(":"):
-                host, port_s = target.rsplit(":", 1)
-                try:
-                    port = int(port_s)
-                except ValueError:
-                    reply(b"HTTP/1.1 400 Bad Port\r\n\r\n")
-                    return
-            else:
-                host, port = target.strip("[]"), 443
+            authority = re.fullmatch(r"(?:\[([0-9a-fA-F:]+)\]|([A-Za-z0-9.-]+)):([0-9]{1,5})", target)
+            if not authority:
+                reply(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                return
+            host = authority[1] or authority[2]
+            if len(host) > 253:
+                raise _RequestTooLarge
+            port = int(authority[3])
+            if not 1 <= port <= 65535:
+                reply(b"HTTP/1.1 400 Bad Port\r\n\r\n")
+                return
 
             self.emit_event(
                 EVT_CONNECT_RECEIVED,
@@ -631,6 +656,8 @@ class TrustedEgressBroker:
                 detail=f"client_req_id={client_req_id or '-'}",
             )
 
+            if self._crashed:
+                return
             decision = self.evaluate_destination(host, port)
             if decision.reason.startswith("dns_"):
                 self.emit_event(
@@ -683,12 +710,21 @@ class TrustedEgressBroker:
                 port=decision.port,
                 detail=f"pinned={len(decision.resolved_addrs)}",
             )
-            upstream, reason = self.open_upstream_fn(
-                decision.host,
-                decision.port,
-                self.connect_timeout_seconds,
-                decision.resolved_addrs,
-            )
+            if self._crashed:
+                return
+            if time.monotonic() >= conn.deadline:
+                self._lifecycle.fail("broker_handler_timeout")
+                return
+            try:
+                upstream, _ = self.open_upstream_fn(
+                    decision.host, decision.port,
+                    min(self.connect_timeout_seconds, conn.deadline - time.monotonic()),
+                    decision.resolved_addrs,
+                )
+            except Exception:
+                upstream = None
+            if upstream is not None and not self._lifecycle.own_upstream(conn, upstream):
+                return
             if upstream is None:
                 self.emit_event(
                     EVT_UPSTREAM_CONNECT_FAILED,
@@ -696,12 +732,12 @@ class TrustedEgressBroker:
                     host=decision.host,
                     port=decision.port,
                     ok=False,
-                    detail=reason,
+                    detail="upstream_connect_failed",
                 )
                 reply(
                     (
                         f"HTTP/1.1 502 Bad Gateway\r\n"
-                        f"X-EOS-Deny: {reason}\r\n"
+                        "X-EOS-Deny: upstream_connect_failed\r\n"
                         f"X-EOS-Request-Id: {request_id}\r\n"
                         f"\r\n"
                     ).encode("utf-8")
@@ -713,7 +749,7 @@ class TrustedEgressBroker:
                 request_id=request_id,
                 host=decision.host,
                 port=decision.port,
-                detail=reason,
+                detail="upstream_connected",
             )
             # Never advertise CONNECT success without a live upstream socket.
             reply(
@@ -729,27 +765,17 @@ class TrustedEgressBroker:
                 host=decision.host,
                 port=decision.port,
             )
-            with self._lock:
-                self._tunnel_stats.append(
-                    {
-                        "request_id": request_id,
-                        "host": decision.host,
-                        "port": decision.port,
-                        "pinned_addrs": list(decision.resolved_addrs),
-                        "bytes": 0,
-                        "reason": "established",
-                        "observed_at": utc_now(),
-                    }
-                )
-                stats_index = len(self._tunnel_stats) - 1
+            if self._crashed:
+                return
 
             stats = forward_bidirectional(
                 client_sock,
                 upstream,
-                deadline_seconds=self.tunnel_deadline_seconds,
+                deadline_seconds=min(self.tunnel_deadline_seconds, conn.deadline - time.monotonic()),
                 max_bytes=self.max_tunnel_bytes,
+                cancelled=self._lifecycle.cancelled.is_set,
+                close_sockets=False,
             )
-            upstream = None  # closed inside forward_bidirectional
             close_code = EVT_TUNNEL_CLOSED
             if stats.get("reason") == "deadline_exceeded":
                 close_code = EVT_TUNNEL_TIMEOUT
@@ -775,17 +801,20 @@ class TrustedEgressBroker:
                     ok=close_code == EVT_TUNNEL_CLOSED,
                     detail=str(stats.get("reason")),
                 )
-                if 0 <= stats_index < len(self._tunnel_stats):
-                    self._tunnel_stats[stats_index].update(stats)
-                    self._tunnel_stats[stats_index]["closed_at"] = utc_now()
-        finally:
-            if upstream is not None:
-                try:
-                    upstream.close()
-                except OSError:
-                    pass
-            with self._lock:
-                self._active -= 1
+                self._record("tunnel_stats", {
+                    "request_id": request_id, "host": decision.host, "port": decision.port,
+                    **stats, "closed_at": utc_now(),
+                })
+        except _RequestTooLarge:
+            self._overflow("broker_request_byte_limit")
+        except UnicodeError:
+            reply(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+        except TimeoutError:
+            if not self._crashed:
+                self._lifecycle.fail("broker_handler_timeout")
+        except OSError:
+            # A peer may disconnect while reading or writing; no completion is recorded.
+            return
 
 
 def write_tcp_uds_relay_script(path: Path) -> Path:

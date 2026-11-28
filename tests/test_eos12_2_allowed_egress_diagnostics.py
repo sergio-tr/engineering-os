@@ -11,6 +11,7 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, create_autospec, patch
 
@@ -390,18 +391,24 @@ class BrokerEventTests(unittest.TestCase):
             {
                 "code": EVT_DESTINATION_DENIED,
                 "host": "evil.example",
+                "request_id": "breq-000000000001",
+                "port": 443,
                 "ok": False,
                 "detail": "destination_not_allowlisted",
             },
             {
                 "code": EVT_DESTINATION_DENIED,
                 "host": "10.0.0.1",
+                "request_id": "breq-000000000002",
+                "port": 443,
                 "ok": False,
                 "detail": "ip_literal_bypass_denied",
             },
             {
                 "code": EVT_DESTINATION_DENIED,
                 "host": "1.2.3.4",
+                "request_id": "breq-000000000003",
+                "port": 443,
                 "ok": False,
                 "detail": "ip_literal_bypass_denied",
             },
@@ -533,7 +540,7 @@ class EnforcementEvidenceTests(unittest.TestCase):
 
     def run_fixture(
         self, *, events=None, lines=None, container_cleanup=True, broker_cleanup=True,
-        injected=False, cleanup_overrides=None
+        injected=False, cleanup_overrides=None, broker_overrides=None
     ):
         work_dir = Path(self.temp.name)
         runtime = create_autospec(BrokerRuntime, instance=True)
@@ -546,7 +553,21 @@ class EnforcementEvidenceTests(unittest.TestCase):
         )
         runtime.interrupt.return_value = {"evaluate_api_cursor": {"allowed": False}}
         runtime.stop.return_value = {
+            "shutdown_requested": True,
+            "shutdown_deadline": 1.0,
+            "listener_stopped_within_deadline": True,
+            "handlers_completed_within_deadline": broker_cleanup,
+            "deadline_exceeded": False,
+            "shutdown_timeout_latched": False,
+            "listener_stopped": True,
+            "handlers_quiescent": broker_cleanup,
+            "active_handlers": 0 if broker_cleanup else 1,
+            "owned_sockets_closed": broker_cleanup,
+            "socket_removed": True,
+            "artifacts_removed": broker_cleanup,
+            "evidence_overflow": False,
             "cleanup_verified": broker_cleanup,
+            **(broker_overrides or {}),
             "tunnel_events": self.allowed_events + self.denied_events if events is None else events,
         }
         handle = InjectedNetworkProbeProcess(
@@ -574,11 +595,13 @@ class EnforcementEvidenceTests(unittest.TestCase):
         digest = "sha256:" + "a" * 64
         module = "engineering_os.infrastructure.network.probe.network_probe_executor"
 
-        def start(argv, *, container_name):
+        def start(argv, *, launch, output_limits):
             return handle, argv
 
         with (
-            patch.object(executor, "resolve_image", return_value=synthetic_probe_image(digest)),
+            patch.object(executor, "resolve_image", return_value=replace(
+                synthetic_probe_image(digest), local=True, python3={"checked": True, "ok": True},
+            )),
             patch.object(handle, "cleanup", return_value=cleanup),
             patch(f"{module}.SubprocessOciHandle.start_podman", side_effect=start) as spawn,
             patch(f"{module}._seed_broker_policy_denials"),
@@ -593,22 +616,78 @@ class EnforcementEvidenceTests(unittest.TestCase):
         self.assertEqual(spawn.call_count, 0 if injected else 1, result.failure_reason)
         return result
 
+    def test_late_output_failure_blocks_enforcement_even_with_verified_cleanup(self):
+        for injected in (False, True):
+            with self.subTest(injected=injected):
+                result = self.run_fixture(
+                    injected=injected, cleanup_overrides={"output_failure": "stdout_queue_limit"},
+                )
+                self.assertFalse(result.enforcement_verified)
+                self.assertFalse(result.transport_verified)
+                self.assertEqual(result.status, "FAILED")
+                self.assertEqual(result.failure_reason, "probe_output_failure:stdout_queue_limit")
+                self.assertTrue(result.cleanup["container"]["cleanup_verified"])
+
+    def test_malformed_unknown_and_duplicate_guest_records_cannot_hide_behind_valid_evidence(self):
+        for record in (
+            "PROBE_HTTP unrelated_case 200 req-other",
+            "PROBE_RESULT private_address denied ip_literal_bypass_denied req-deny-2",
+            "PROBE_EVENT relay CLEANUP fail untrusted-detail -",
+            "PROBE_RESULT relay_start failed unexpected",
+        ):
+            with self.subTest(record=record):
+                result = self.run_fixture(lines=[record, *self.lines])
+                self.assertFalse(result.enforcement_verified)
+                self.assertFalse(result.transport_verified)
+
+    def test_broker_overflow_or_contradictory_quiescence_never_verifies(self):
+        for overrides in (
+            {"evidence_overflow": True, "overflow_reason": "broker_evidence_count_limit"},
+            {"owned_sockets_closed": False},
+            {"active_handlers": 1},
+            {"handlers_quiescent": False},
+            {"listener_stopped": False},
+            {"stopped": False},
+            {"listener_stopped_within_deadline": False},
+            {"handlers_completed_within_deadline": False},
+            {"shutdown_deadline": float("nan")},
+            {"shutdown_timeout_latched": None},
+        ):
+            with self.subTest(overrides=overrides):
+                result = self.run_fixture(broker_overrides=overrides)
+                self.assertTrue(result.cleanup["container"]["cleanup_verified"])
+                self.assertFalse(result.enforcement_verified)
+                self.assertEqual(result.status, "FAILED")
+
+    def test_latched_broker_timeout_survives_valid_oci_cleanup_and_correlation(self):
+        result = self.run_fixture(broker_overrides={
+            "shutdown_timeout_latched": True,
+            "deadline_exceeded": True,
+            "handlers_completed_within_deadline": False,
+        })
+        self.assertTrue(result.allowed_path["broker_correlation_verified"])
+        self.assertTrue(result.cleanup["container"]["cleanup_verified"])
+        self.assertTrue(result.cleanup["broker"]["handlers_quiescent"])
+        self.assertFalse(result.cleanup["broker"]["cleanup_verified"])
+        self.assertFalse(result.enforcement_verified)
+        self.assertEqual(result.status, "FAILED")
+        self.assertEqual(result.failure_reason, "broker_shutdown_timeout")
+
     def test_complete_correlation_is_required_by_the_podman_branch(self) -> None:
         # Evaluate the real-mode decision with mocked process and broker I/O.
         unrelated = [
             {**event, "request_id": OTHER_BROKER_ID, "ok": False}
             for event in self.allowed_events
         ]
-        lines = ["PROBE_HTTP unrelated_case 200 req-other", *self.lines]
         result = self.run_fixture(
-            events=unrelated + self.allowed_events + self.denied_events, lines=lines
+            events=unrelated + self.allowed_events + self.denied_events
         )
         self.assertTrue(result.enforcement_verified, result.failure_reason)
         self.assertEqual(result.verification_level, "ENFORCEMENT_VERIFIED")
-        self.assertEqual(result.allowed_path["request_id"], CLIENT_ID)
+        self.assertEqual(result.allowed_path["request_id"], "probe-allowed")
         self.assertEqual(result.allowed_path["broker_request_id"], BROKER_ID)
         self.assertEqual(result.allowed_path["http_status"], 403)
-        self.assertEqual(result.allowed_path["raw"]["http_statuses"], {"allowed_public": "403"})
+        self.assertNotIn("raw", result.allowed_path)
         self.assertTrue(result.allowed_path["broker_correlation_verified"])
         self.assertTrue(result.allowed_path["bidirectional_traffic"])
         self.assertTrue(all(path["ok"] for path in result.denied_paths))

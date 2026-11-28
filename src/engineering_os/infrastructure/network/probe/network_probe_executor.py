@@ -21,6 +21,9 @@ import tempfile
 from engineering_os.domain.models import new_id, utc_now
 from engineering_os.infrastructure.network.broker.broker_runtime import (
     BrokerRuntime,
+    broker_cleanup_public,
+    broker_cleanup_verified,
+    broker_evidence_complete,
     cursor_proxy_env,
     live_open_upstream,
     proxy_compatibility_matrix,
@@ -44,8 +47,11 @@ from engineering_os.infrastructure.evidence import (
     SYNTHETIC_OCI_EXECUTED,
 )
 from engineering_os.infrastructure.runtime.oci.oci_process import (
+    PROBE_OUTPUT_LIMITS,
     InjectedFixtureProcess,
     OciProcessHandle,
+    OciOutputError,
+    OCI_OUTPUT_FAILURES,
     SubprocessOciHandle,
     valid_podman_container_id,
 )
@@ -56,6 +62,12 @@ from engineering_os.infrastructure.network.probe.probe_image import (
     resolve_probe_image,
     synthetic_probe_image,
     validate_probe_image_ref,
+)
+from engineering_os.infrastructure.network.probe.probe_evidence import (
+    REQUIRED_CONTAINER_OBSERVATIONS,
+    broker_metadata,
+    parse_probe_output,
+    traffic_counts,
 )
 from engineering_os.infrastructure.network.probe.probe_transport import (
     STAGE_CERT_VALIDATED,
@@ -68,6 +80,9 @@ from engineering_os.infrastructure.network.probe.probe_transport import (
 from engineering_os.infrastructure.runtime.oci.podman_executor import (
     require_owner_execution_gates,
     sha256_text,
+)
+from engineering_os.infrastructure.runtime.oci.podman_launch import (
+    ApprovedPodmanLaunch, LocalPodmanImage, PodmanBind, PodmanRunSpec,
 )
 from engineering_os.infrastructure.runtime.sandbox.sandbox_launcher import scan_argv_for_bypass
 
@@ -83,31 +98,6 @@ POLICY_CASES = (
     ("link_local_metadata", "169.254.169.254", 80, False),
     ("ipv6_loopback", "::1", 443, False),
 )
-
-# Container observations required for ENFORCEMENT_VERIFIED.
-# Values are accepted outcome tokens for PROBE_RESULT <case> <outcome> ...
-REQUIRED_CONTAINER_OBSERVATIONS: Dict[str, Set[str]] = {
-    "allowed_public": {"ok"},
-    "unapproved_public": {"denied"},
-    "direct_external": {"denied"},
-    "private_address": {"denied"},
-    "ip_literal": {"denied"},
-}
-
-FALSE_POSITIVE_OUTCOMES = {"attempted", "skipped", "missing", "error", "LEAK"}
-ALLOWED_SUMMARY_FIELDS = {
-    "relay_ready",
-    "connect_status",
-    "tls_ok",
-    "cert_ok",
-    "http_status",
-    "transport_verified",
-    "failure_stage",
-    "failure_code",
-    "request_id",
-    "broker_request_id",
-}
-
 
 @dataclass
 class NetworkProbeRequest:
@@ -283,9 +273,8 @@ def main() -> int:
 
     relay_proc = subprocess.Popen(
         [sys.executable, RELAY],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
     event("relay", STAGE_RELAY_PROCESS_STARTED, True, f"pid={relay_proc.pid}")
 
@@ -297,11 +286,6 @@ def main() -> int:
             report("relay_start", "failed", f"exit_{relay_proc.returncode}")
             emit("PROBE_DONE")
             return 1
-        line = ""
-        if relay_proc.stdout is not None:
-            # Non-blocking-ish: short select via timeout on readline is not available;
-            # fall through to TCP poll which is the authoritative readiness signal.
-            pass
         ok, detail = wait_tcp_ready("127.0.0.1", PORT, deadline_seconds=0.2)
         if ok:
             ready = True
@@ -361,7 +345,8 @@ def main() -> int:
             expect_allow=False,
         )
         for line in format_probe_lines(result, case=case):
-            emit(line)
+            if line.startswith("PROBE_EVENT "):
+                emit(line)
         if result.connect_status == 403 and result.deny_reason:
             if expected_reason_substr in (result.deny_reason or ""):
                 report(case, "denied", result.deny_reason, req)
@@ -435,55 +420,43 @@ def build_probe_podman_argv(
     container_uid: Optional[int] = None,
     container_gid: Optional[int] = None,
 ) -> List[str]:
+    spec = _probe_run_spec(
+        container_name=container_name, paths=(socket_host_path, relay_host_path,
+                                              workload_host_path, transport_host_path),
+        limits=(memory_limit, cpu_limit, pids_limit), container_uid=container_uid,
+        container_gid=container_gid,
+    )
+    return _render_probe_argv(spec, image_ref)
+
+
+def _probe_run_spec(
+    *, container_name: str, paths: tuple[str, str, str, str],
+    limits: tuple[str, str, int], container_uid: Optional[int],
+    container_gid: Optional[int],
+) -> PodmanRunSpec:
     if not re.fullmatch(r"eos-netprobe-[A-Za-z0-9._-]{4,80}", container_name):
         raise RuntimeError("invalid_probe_container_name")
-    for p in (socket_host_path, relay_host_path, workload_host_path, transport_host_path):
-        if not Path(p).exists():
-            raise RuntimeError(f"probe_path_missing:{p}")
+    if any(not Path(path).exists() for path in paths):
+        raise RuntimeError("probe_mount_source_missing")
     uid = os.getuid() if container_uid is None else container_uid
     gid = os.getgid() if container_gid is None else container_gid
-    env = cursor_proxy_env()
-    argv = [
-        "podman",
-        "run",
-        "-i",
-        "--pull=never",
-        "--read-only",
-        "--network",
-        "none",
-        "--userns=keep-id",
-        "--user",
-        f"{uid}:{gid}",
-        "--cap-drop",
-        "ALL",
-        "--security-opt",
-        "no-new-privileges",
-        "--memory",
-        memory_limit,
-        "--cpus",
-        cpu_limit,
-        "--pids-limit",
-        str(pids_limit),
-        "--tmpfs",
-        "/runtime/tmp:rw,noexec,nosuid,size=16m",
-        "--tmpfs",
-        "/tmp:rw,noexec,nosuid,size=16m",
-        "--mount",
-        f"type=bind,src={socket_host_path},dst=/runtime/egress/broker.sock",
-        "--mount",
-        f"type=bind,src={relay_host_path},dst=/runtime/egress/relay.py,ro",
-        "--mount",
-        f"type=bind,src={workload_host_path},dst=/probe/run.py,ro",
-        "--mount",
-        f"type=bind,src={transport_host_path},dst=/probe/transport.py,ro",
-        "--workdir",
-        "/tmp",
-        "--name",
-        container_name,
-    ]
-    for key, value in env.items():
-        argv.extend(["-e", f"{key}={value}"])
-    argv.extend([image_ref, "python3", "/probe/run.py"])
+    socket_path, relay, workload, transport = paths
+    return PodmanRunSpec(
+        name=container_name, workload=("python3", "/probe/run.py"),
+        user=f"{uid}:{gid}", limits=limits, workdir="/tmp",
+        tmpfs=("/runtime/tmp:rw,noexec,nosuid,size=16m", "/tmp:rw,noexec,nosuid,size=16m"),
+        binds=(
+            PodmanBind(socket_path, "/runtime/egress/broker.sock", readonly=False),
+            PodmanBind(relay, "/runtime/egress/relay.py"),
+            PodmanBind(workload, "/probe/run.py"),
+            PodmanBind(transport, "/probe/transport.py"),
+        ),
+        guest_env=tuple(cursor_proxy_env().items()),
+    )
+
+
+def _render_probe_argv(spec: PodmanRunSpec, image_ref: str) -> List[str]:
+    argv = spec.argv(image_ref)
     bypass = scan_argv_for_bypass(argv)
     if bypass:
         raise RuntimeError(f"argv_bypass:{','.join(bypass)}")
@@ -492,93 +465,9 @@ def build_probe_podman_argv(
         raise RuntimeError("secret_in_probe_argv")
     if "docker.sock" in joined or "podman.sock" in joined:
         raise RuntimeError("runtime_socket_mount_forbidden")
-    if "65534:65534" in joined and uid != 65534:
+    if "65534:65534" in joined and not spec.user.startswith("65534:"):
         raise RuntimeError("nobody_uid_incompatible_with_socket_0600")
     return argv
-
-
-def parse_probe_output(
-    lines: Sequence[str],
-) -> Tuple[Dict[str, str], bool, List[str], List[Dict[str, Any]], Dict[str, Any]]:
-    """Parse PROBE_RESULT / PROBE_EVENT / PROBE_ALLOWED_PATH lines."""
-    observations: Dict[str, str] = {}
-    diagnostics: List[str] = []
-    events: List[Dict[str, Any]] = []
-    allowed_path: Dict[str, Any] = {}
-    allowed_http: List[List[str]] = []
-    done = False
-    allowed_summary_seen = False
-    for raw in lines:
-        line = raw.strip()
-        parts = line.split()
-        if not parts:
-            continue
-        record = parts[0]
-        if line == "PROBE_DONE":
-            done = True
-            continue
-        if line.startswith("EOS_RELAY_MISSING_RUNTIME"):
-            diagnostics.append(line)
-            observations["relay_runtime"] = "missing"
-            continue
-        if record == "PROBE_ALLOWED_PATH":
-            if allowed_summary_seen:
-                diagnostics.append("duplicate_allowed_path")
-                continue
-            allowed_summary_seen = True
-            for token in parts[1:]:
-                key, sep, value = token.partition("=")
-                if (
-                    not sep
-                    or not value
-                    or key not in ALLOWED_SUMMARY_FIELDS
-                    or key in allowed_path
-                ):
-                    diagnostics.append("invalid_allowed_path_field")
-                    continue
-                allowed_path[key] = value
-            continue
-        if record == "PROBE_EVENT":
-            if len(parts) >= 5:
-                if parts[1] == "allowed_public" and len(parts) != 6:
-                    diagnostics.append("malformed_allowed_event")
-                events.append(
-                    {
-                        "case": parts[1],
-                        "code": parts[2],
-                        "ok": parts[3] == "ok",
-                        "detail": parts[4],
-                        "request_id": parts[5] if len(parts) > 5 else "",
-                    }
-                )
-            elif len(parts) >= 2 and parts[1] == "allowed_public":
-                diagnostics.append("malformed_allowed_event")
-            continue
-        if record == "PROBE_HTTP":
-            if len(parts) >= 2 and parts[1] == "allowed_public":
-                allowed_http.append(parts[2:])
-            continue
-        if record == "PROBE_RESULT":
-            if len(parts) >= 3:
-                if parts[1] == "allowed_public" and parts[1] in observations:
-                    diagnostics.append("duplicate_allowed_result")
-                    continue
-                observations[parts[1]] = parts[2]
-                if parts[1] == "allowed_public":
-                    if len(parts) == 5:
-                        allowed_path["result_detail"] = parts[3]
-                        allowed_path["result_request_id"] = parts[4]
-                    else:
-                        diagnostics.append("malformed_allowed_result")
-            else:
-                diagnostics.append(f"malformed:{line}")
-    if allowed_http:
-        expected = [allowed_path.get("http_status"), allowed_path.get("request_id")]
-        if allowed_http == [expected]:
-            allowed_path["http_statuses"] = {"allowed_public": expected[0]}
-        else:
-            diagnostics.append("inconsistent_allowed_http")
-    return observations, done, diagnostics, events, allowed_path
 
 
 def evaluate_container_observations(
@@ -599,57 +488,50 @@ def evaluate_container_observations(
         outcome = observations.get(case)
         if outcome is None:
             problems.append(f"missing_observation:{case}")
-        elif outcome in FALSE_POSITIVE_OUTCOMES or outcome not in accepted:
+        elif outcome not in accepted:
             problems.append(f"bad_observation:{case}={outcome}")
-    if observations.get("relay_runtime") == "missing":
-        problems.append("relay_runtime_missing_python3")
+    for case in sorted(observations.keys() - REQUIRED_CONTAINER_OBSERVATIONS.keys()):
+        problems.append("relay_runtime_missing_python3" if case == "relay_runtime"
+                        else f"probe_stage_failed:{case}")
     ap = allowed_path or {}
     if observations.get("allowed_public") == "ok":
         # Require explicit transport flags when present.
-        tv = str(ap.get("transport_verified", "")).lower()
-        if tv and tv not in {"true", "1", "yes"}:
+        if "transport_verified" in ap and ap["transport_verified"] is not True:
             problems.append("allowed_public_ok_without_transport_verified")
     return (not problems), problems
 
 
 def _allowed_flag(allowed_path: Dict[str, Any], field_name: str) -> bool:
-    return str(allowed_path.get(field_name, "")).lower() in {"true", "1", "yes"}
+    return allowed_path.get(field_name) is True
 
 
 def _allowed_transport_verified(
     allowed_path: Dict[str, Any], probe_events: Sequence[Dict[str, Any]]
 ) -> bool:
     """Check that the result, summary, and stage evidence describe one exchange."""
-    client_id = allowed_path.get("request_id")
-    status = allowed_path.get("http_status", "")
+    status = allowed_path.get("http_status")
     if (
-        client_id in (None, "", "-")
-        or allowed_path.get("result_request_id") != client_id
-        or re.fullmatch(r"[2-5][0-9]{2}", status) is None
-        or allowed_path.get("result_detail") != f"http_{status}"
-        or allowed_path.get("http_statuses") != {"allowed_public": status}
-        or allowed_path.get("connect_status") != "200"
-        or allowed_path.get("failure_stage") != "-"
-        or allowed_path.get("failure_code") != "-"
+        type(status) is not int or not 200 <= status <= 599
+        or allowed_path.get("connect_status") != 200
+        or allowed_path.get("failure_stage") is not None
+        or allowed_path.get("failure_code") is not None
         or not all(
-            _allowed_flag(allowed_path, name)
-            for name in ("relay_ready", "tls_ok", "cert_ok", "transport_verified")
+            _allowed_flag(allowed_path, field)
+            for field in ("relay_ready", "tls_ok", "cert_ok", "transport_verified")
         )
     ):
         return False
-
+    stages = (
+        STAGE_CONNECT_200, STAGE_TLS_COMPLETED, STAGE_CERT_VALIDATED, STAGE_HTTP_SENT,
+        STAGE_HTTP_RESPONSE,
+    )
     events = [event for event in probe_events if event["case"] == "allowed_public"]
-    if any(event["request_id"] != client_id or not event["ok"] for event in events):
-        return False
-    stages = {
-        STAGE_CONNECT_200: "connection_established",
-        STAGE_TLS_COMPLETED: "handshake_ok",
-        STAGE_CERT_VALIDATED: "hostname=api.cursor.com",
-        STAGE_HTTP_SENT: "GET_/",
-        STAGE_HTTP_RESPONSE: f"status={status}",
-    }
-    observed = [(e["code"], e["detail"]) for e in events if e["code"] in stages]
-    return observed == list(stages.items())
+    observed = [event for event in events if event["code"] in stages]
+    return (
+        tuple(event["code"] for event in observed) == stages
+        and all(event["ok"] for event in events)
+        and observed[-1]["http_status"] == status
+    )
 
 
 @dataclass(frozen=True)
@@ -711,15 +593,8 @@ def correlate_allowed_with_broker(
 
 
 def _has_bidirectional_traffic(detail: object) -> bool:
-    match = re.fullmatch(
-        r"bytes=([1-9][0-9]{0,19}) client_to_upstream=([1-9][0-9]{0,19}) "
-        r"upstream_to_client=([1-9][0-9]{0,19})",
-        str(detail),
-    )
-    if match is None:
-        return False
-    total, sent, received = map(int, match.groups())
-    return total == sent + received
+    counts = traffic_counts(detail)
+    return counts.get("client_to_upstream", 0) > 0 and counts.get("upstream_to_client", 0) > 0
 
 
 def correlate_denied_with_broker(
@@ -733,6 +608,7 @@ def correlate_denied_with_broker(
         e
         for e in tunnel_events
         if e.get("code") == "DESTINATION_DENIED" and e.get("ok") is False
+        and valid_broker_request_id(e.get("request_id")) and e.get("port") == 443
     ]
     mapping = {
         "unapproved_public": "evil.example",
@@ -746,7 +622,7 @@ def correlate_denied_with_broker(
             "case": case,
             "host": host,
             "container_outcome": outcome,
-            "broker_denials": matches,
+            "broker_denials": [broker_metadata(event) for event in matches],
             "ok": outcome == "denied" and bool(matches),
         }
         denied_paths.append(entry)
@@ -787,7 +663,7 @@ class InjectedNetworkProbeProcess(InjectedFixtureProcess):
                 "PROBE_EVENT allowed_public CERT_VALIDATED ok hostname=api.cursor.com req-allow-inj",
                 "PROBE_EVENT allowed_public HTTP_SENT ok GET_/ req-allow-inj",
                 "PROBE_EVENT allowed_public HTTP_RESPONSE ok status=403 req-allow-inj",
-                "PROBE_ALLOWED_PATH relay_ready=true connect_status=200 tls_ok=true cert_ok=true http_status=403 transport_verified=true failure_stage=- failure_code=- request_id=req-allow-inj",
+                "PROBE_ALLOWED_PATH relay_ready=true connect_status=200 tls_ok=true cert_ok=true http_status=403 transport_verified=true failure_stage=- failure_code=- request_id=req-allow-inj broker_request_id=-",
                 "PROBE_RESULT allowed_public ok http_403 req-allow-inj",
                 "PROBE_HTTP allowed_public 403 req-allow-inj",
                 "PROBE_RESULT unapproved_public denied destination_not_allowlisted req-deny-1",
@@ -797,6 +673,10 @@ class InjectedNetworkProbeProcess(InjectedFixtureProcess):
                 "PROBE_DONE",
             ]
         )
+
+
+    def cleanup(self, **kwargs: Any) -> Dict[str, Any]:
+        return {**super().cleanup(**kwargs), "stdout_pending_frames": len(self._stdout)}
 
 
 class NetworkProbeExecutor:
@@ -1018,6 +898,7 @@ class NetworkProbeExecutor:
             container_gid=gid,
         )
 
+        approved_image = None
         try:
             identity = self.resolve_image(
                 request.image_ref or None,
@@ -1032,7 +913,13 @@ class NetworkProbeExecutor:
                         + ",".join(identity.blocked_reasons or ["unknown"]),
                         code="probe_image_validation_failed",
                     )
-                selected_image = identity.image_id or identity.requested_ref
+                if not identity.local or not identity.python3.get("checked") or not identity.python3.get("ok"):
+                    raise ProbeImageError("probe_image_not_locally_verified")
+                approved_image = LocalPodmanImage.verify(
+                    request.image_ref, {"Id": identity.image_id, "Digest": identity.digest,
+                                        "RepoDigests": identity.repo_digests},
+                )
+                selected_image = approved_image.image_id
             elif not request.image_ref:
                 # Injected offline path may use synthetic identity.
                 identity = synthetic_probe_image()
@@ -1059,7 +946,7 @@ class NetworkProbeExecutor:
                         "host": host,
                         "port": port,
                         "expected_allowed": expect,
-                        "decision": decision.to_dict(),
+                        "decision": broker_metadata(decision.to_dict()),
                         "ok": decision.allowed == expect,
                         "layer": "policy",
                     }
@@ -1079,7 +966,7 @@ class NetworkProbeExecutor:
                     "case": "dns_rebinding",
                     "host": "api.cursor.com",
                     "expected_allowed": False,
-                    "decision": rd.to_dict(),
+                    "decision": broker_metadata(rd.to_dict()),
                     "ok": not rd.allowed,
                     "layer": "policy",
                 }
@@ -1090,16 +977,12 @@ class NetworkProbeExecutor:
                 Path(instance.work_dir) / "transport.py"
             )
             name = f"eos-netprobe-{request.execution_id[-12:]}"
-            argv = build_probe_podman_argv(
-                image_ref=selected_image or request.image_ref,
-                container_name=name,
-                socket_host_path=instance.socket_path,
-                relay_host_path=instance.relay_path,
-                workload_host_path=str(workload),
-                transport_host_path=str(transport_mod),
-                container_uid=uid,
-                container_gid=gid,
+            run_spec = _probe_run_spec(
+                container_name=name, paths=(instance.socket_path, instance.relay_path,
+                                            str(workload), str(transport_mod)),
+                limits=("128m", "0.25", 32), container_uid=uid, container_gid=gid,
             )
+            argv = _render_probe_argv(run_spec, selected_image or request.image_ref)
 
             if self.process_factory:
                 handle = self.process_factory(request)
@@ -1113,7 +996,11 @@ class NetworkProbeExecutor:
                     status = "REFUSED_PODMAN_DISABLED"
                     provenance = ERROR
                 else:
-                    handle, argv = SubprocessOciHandle.start_podman(argv, container_name=name)
+                    assert approved_image is not None
+                    launch = ApprovedPodmanLaunch(run_spec, approved_image)
+                    handle, argv = SubprocessOciHandle.start_podman(
+                        argv, launch=launch, output_limits=PROBE_OUTPUT_LIMITS,
+                    )
                     provenance = SYNTHETIC_OCI_EXECUTED
                     mode = "PODMAN"
 
@@ -1126,7 +1013,7 @@ class NetworkProbeExecutor:
                             break
                         continue
                     lines.append(line)
-                    if line.strip() == "PROBE_DONE":
+                    if line == "PROBE_DONE":
                         break
 
             interrupt = self.broker_runtime.interrupt(request.execution_id)
@@ -1134,42 +1021,54 @@ class NetworkProbeExecutor:
                 {
                     "case": "broker_shutdown_interrupts",
                     "expected_allowed": False,
-                    "decision": interrupt.get("evaluate_api_cursor"),
+                    "decision": broker_metadata(interrupt.get("evaluate_api_cursor")),
                     "ok": not (interrupt.get("evaluate_api_cursor") or {}).get(
                         "allowed", True
                     ),
                     "layer": "runtime",
                 }
             )
-        except Exception as exc:  # noqa: BLE001
-            failure_reason = f"probe_exception:{exc}"
+        except OciOutputError as exc:
+            failure_reason = f"probe_output_failure:{exc.code}"
+        except ProbeImageError as exc:
+            failure_reason = exc.code
+        except Exception:  # noqa: BLE001
+            failure_reason = "probe_exception"
             status = "FAILED"
             provenance = ERROR
         finally:
             if handle is not None:
                 try:
                     cleanup_handle = handle.cleanup(grace_seconds=2.0)
-                except Exception as exc:  # noqa: BLE001
+                except Exception:  # noqa: BLE001
                     cleanup_handle = {
                         "cleaned_up": False,
-                        "error": f"cleanup_exception:{exc}",
+                        "error": "container_cleanup_exception",
                     }
             try:
-                broker_cleanup = self.broker_runtime.stop(request.execution_id)
-            except Exception as exc:  # noqa: BLE001
+                broker_cleanup = self.broker_runtime.stop(request.execution_id, include_probe_evidence=True)
+            except Exception:  # noqa: BLE001
                 broker_cleanup = {
                     "stopped": False,
                     "cleanup_verified": False,
-                    "error": f"broker_cleanup_exception:{exc}",
+                    "error": "broker_cleanup_exception",
                 }
+
+        output_failure = (handle.output_failure or cleanup_handle.get("output_failure")) if handle else None
+        if output_failure:
+            output_failure = _output_failure_category(output_failure)
+            failure_reason = f"probe_output_failure:{output_failure}"
+            status = "FAILED"
 
         observations, done, diagnostics, probe_events, allowed_path = parse_probe_output(
             lines
         )
+        if cleanup_handle.get("stdout_pending_frames"):
+            diagnostics.append("unexpected_record_after_done")
         obs_ok, obs_problems = evaluate_container_observations(
             observations, done=done, allowed_path=allowed_path
         )
-        tunnel_events = list(broker_cleanup.get("tunnel_events") or [])
+        tunnel_events = _evidence_rows(broker_cleanup, "tunnel_events")
         denied_paths, deny_problems = correlate_denied_with_broker(
             observations, tunnel_events
         )
@@ -1182,7 +1081,9 @@ class NetworkProbeExecutor:
             container_cleanup_ok = _verified_container_removal(
                 cleanup_handle, handle.container_id if handle else None
             )
-        cleanup_ok = container_cleanup_ok and broker_cleanup.get("cleanup_verified") is True
+        cleanup_ok = container_cleanup_ok and broker_cleanup_verified(broker_cleanup)
+        broker_evidence_ok = broker_evidence_complete(broker_cleanup)
+        public_broker_cleanup = broker_cleanup_public(broker_cleanup)
 
         # Attach container observation cases (never promote attempted→ok).
         for case_name, outcome in observations.items():
@@ -1217,7 +1118,8 @@ class NetworkProbeExecutor:
             )
 
         transport_ok = (
-            mode in {"INJECTED", "PODMAN"}
+            not output_failure
+            and mode in {"INJECTED", "PODMAN"}
             and observations.get("allowed_public") == "ok"
             and "relay_runtime" not in observations
             and not diagnostics
@@ -1244,6 +1146,7 @@ class NetworkProbeExecutor:
             and denials_ok
             and allowed_broker.verified
             and cleanup_ok
+            and broker_evidence_ok
             and mode == "PODMAN"
             and status != "REFUSED_PODMAN_DISABLED"
             and failure_reason is None
@@ -1251,9 +1154,17 @@ class NetworkProbeExecutor:
 
         if status == "REFUSED_PODMAN_DISABLED":
             verification_level = "POLICY_VALIDATED" if policy_ok else "FAILED"
-        elif failure_reason and mode != "INJECTED":
+        elif output_failure or (failure_reason and mode != "INJECTED"):
             verification_level = "FAILED"
             status = "FAILED"
+        elif public_broker_cleanup["shutdown_error"] == "broker_shutdown_timeout":
+            verification_level = "TRANSPORT_VERIFIED" if policy_ok and transport_ok else "FAILED"
+            status = "FAILED"
+            failure_reason = "broker_shutdown_timeout"
+        elif not broker_evidence_ok:
+            verification_level = "TRANSPORT_VERIFIED" if policy_ok and transport_ok else "FAILED"
+            status = "FAILED"
+            failure_reason = "broker_evidence_incomplete"
         elif enforcement_ok:
             verification_level = "ENFORCEMENT_VERIFIED"
             status = "COMPLETED"
@@ -1292,11 +1203,20 @@ class NetworkProbeExecutor:
                 + ",".join(obs_problems or deny_problems or ["unknown"])
             )
 
-        # Normalize allowed_path booleans for machine-readable output.
+        linked_request = allowed_path.get("broker_request_id") if allowed_broker.verified else None
+        broker_events = [broker_metadata(event, linked_request=linked_request) for event in tunnel_events]
+        broker_cleanup = {
+            **public_broker_cleanup,
+            "tunnel_events": broker_events,
+            "observations": [broker_metadata(row) for row in _evidence_rows(broker_cleanup, "observations")],
+            "tunnel_stats": [broker_metadata(row) for row in _evidence_rows(broker_cleanup, "tunnel_stats")],
+        }
+        safe_container_id = _probe_container_id(handle.container_id if handle else None)
+        # Publish only validated values and host-issued correlation references.
         allowed_path_out = {
             "relay_ready": _allowed_flag(allowed_path, "relay_ready"),
             "broker_connected": EVT_CONNECT_RECEIVED in allowed_broker.stages,
-            "connect_response_code": _maybe_int(allowed_path.get("connect_status")),
+            "connect_response_code": allowed_path.get("connect_status"),
             "destination_allowed": EVT_DESTINATION_ALLOWED in allowed_broker.stages,
             "dns_resolution": EVT_DNS_RESOLVED in allowed_broker.stages,
             "upstream_connected": EVT_UPSTREAM_CONNECTED in allowed_broker.stages,
@@ -1305,21 +1225,12 @@ class NetworkProbeExecutor:
             "broker_correlation_verified": allowed_broker.verified,
             "tls_handshake": _allowed_flag(allowed_path, "tls_ok"),
             "certificate_validated": _allowed_flag(allowed_path, "cert_ok"),
-            "http_status": _maybe_int(allowed_path.get("http_status")),
+            "http_status": allowed_path.get("http_status"),
             "transport_verified": transport_ok,
-            "failure_stage": allowed_path.get("failure_stage")
-            if str(allowed_path.get("failure_stage", "-")) not in {"-", ""}
-            else None,
-            "failure_code": allowed_path.get("failure_code")
-            if str(allowed_path.get("failure_code", "-")) not in {"-", ""}
-            else None,
-            "request_id": allowed_path.get("request_id"),
-            "broker_request_id": (
-                allowed_path["broker_request_id"]
-                if valid_broker_request_id(allowed_path.get("broker_request_id"))
-                else None
-            ),
-            "raw": dict(allowed_path),
+            "failure_stage": allowed_path.get("failure_stage"),
+            "failure_code": allowed_path.get("failure_code"),
+            "request_id": "probe-allowed" if allowed_path.get("request_id") else None,
+            "broker_request_id": linked_request,
         }
 
         run_id = new_id("netprobe")
@@ -1331,29 +1242,29 @@ class NetworkProbeExecutor:
             broker={
                 **(instance.to_dict() if instance else {}),
                 "mode": mode,
-                "interrupt": interrupt,
+                "interrupt": {"evaluate_api_cursor": broker_metadata(interrupt.get("evaluate_api_cursor"))},
                 "observations": broker_cleanup.get("observations") or [],
                 "tunnel_stats": broker_cleanup.get("tunnel_stats") or [],
-                "tunnel_events": tunnel_events,
-                "live_connect_enabled": self.broker_runtime.status().get(
-                    "live_connect_enabled"
-                ),
+                "tunnel_events": broker_events,
+                "live_connect_enabled": self.broker_runtime.status().get("live_connect_enabled") is True,
             },
             argv=argv,
-            container_id=handle.container_id if handle else None,
+            container_id=safe_container_id,
             cleanup={
-                "container": cleanup_handle,
+                "container": _container_cleanup_metadata(cleanup_handle),
                 "broker": broker_cleanup,
             },
             evidence_refs=[
                 f"netprobe:{run_id}",
                 f"broker:{(instance.broker_id if instance else 'none')}",
-                f"container:{(handle.container_id if handle else 'none')}",
+                f"container:{safe_container_id or 'none'}",
             ],
             evidence_hashes={
                 "cases": sha256_text(str(cases)),
                 "argv": sha256_text(str(argv)),
-                "output": sha256_text("\n".join(lines)),
+                "output": sha256_text(json.dumps(
+                    [observations, diagnostics, probe_events, allowed_path_out], sort_keys=True,
+                )),
             },
             provenance=provenance,
             status=status,
@@ -1370,9 +1281,53 @@ class NetworkProbeExecutor:
             image_identity=image_identity_dict,
             allowed_path=allowed_path_out,
             denied_paths=denied_paths,
-            tunnel_events=tunnel_events,
+            tunnel_events=broker_events,
             probe_events=probe_events,
         )
+
+
+def _evidence_rows(data: Dict[str, Any], key: str) -> list[dict[str, Any]]:
+    rows = data.get(key)
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
+def _probe_container_id(value: object) -> Optional[str]:
+    return value if (
+        valid_podman_container_id(value) or isinstance(value, str)
+        and re.fullmatch(r"injected-(?:netprobe|probe-[0-9a-f]{8})", value)
+    ) else None
+
+
+def _output_failure_category(value: object) -> str:
+    return value if isinstance(value, str) and value in OCI_OUTPUT_FAILURES else "output_failure"
+
+
+def _container_cleanup_metadata(cleanup: Dict[str, Any]) -> Dict[str, Any]:
+    clean = {
+        key: cleanup[key] for key in (
+            "cleaned_up", "cleanup_requested", "cleanup_verified", "removal_succeeded",
+            "process_exited_cleanly", "sigkill_used", "stderr_limit_exceeded",
+        ) if type(cleanup.get(key)) is bool
+    }
+    for key in ("cleanup_returncode", "exit_code", "stderr_bytes", "stdout_pending_frames"):
+        value = cleanup.get(key)
+        if key in cleanup and (value is None or type(value) is int and -(2**31) <= value < 2**31):
+            clean[key] = value
+    if "container_id" in cleanup:
+        clean["container_id"] = _probe_container_id(cleanup["container_id"])
+    if cleanup.get("error"):
+        clean["error"] = "container_cleanup_failed"
+    if cleanup.get("output_failure"):
+        clean["output_failure"] = _output_failure_category(cleanup["output_failure"])
+    presence = cleanup.get("container_presence")
+    if isinstance(presence, dict):
+        state, rc = presence.get("state"), presence.get("returncode")
+        clean["container_presence"] = {
+            "container_id": _probe_container_id(presence.get("container_id")),
+            "state": state if state in ("absent", "present", "unknown") else "unknown",
+            "returncode": rc if type(rc) is int and -255 <= rc <= 255 else None,
+        }
+    return clean
 
 
 def _verified_container_removal(cleanup: Dict[str, Any], expected_id: Optional[str]) -> bool:
@@ -1396,20 +1351,12 @@ def _verified_container_removal(cleanup: Dict[str, Any], expected_id: Optional[s
     )
 
 
-def _maybe_int(value: Any) -> Optional[int]:
-    try:
-        if value is None or value == "" or value == "None":
-            return None
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def _seed_broker_policy_denials(socket_path: str) -> None:
     """Issue CONNECT requests for known-denied hosts to create broker events."""
     import socket as _socket
 
-    for host, port in (("evil.example", 443), ("10.0.0.1", 443), ("1.2.3.4", 443)):
+    for index, host in enumerate(("evil.example", "10.0.0.1", "1.2.3.4")):
+        port = 443
         try:
             sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
             sock.settimeout(2.0)
@@ -1418,7 +1365,7 @@ def _seed_broker_policy_denials(socket_path: str) -> None:
                 (
                     f"CONNECT {host}:{port} HTTP/1.1\r\n"
                     f"Host: {host}:{port}\r\n"
-                    f"X-EOS-Request-Id: seed-{host}\r\n"
+                    f"X-EOS-Request-Id: req-seed-{index}\r\n"
                     f"\r\n"
                 ).encode("ascii")
             )

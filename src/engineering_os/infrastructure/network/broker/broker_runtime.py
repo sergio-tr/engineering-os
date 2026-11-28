@@ -11,7 +11,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set
+import math
 import os
+import re
+import stat
 import tempfile
 import threading
 
@@ -25,6 +28,7 @@ from engineering_os.infrastructure.network.broker.egress_broker import (
     live_open_upstream,
     write_tcp_uds_relay_script,
 )
+from engineering_os.infrastructure.network.broker.broker_records import BrokerEvidenceBudget
 from engineering_os.infrastructure.network.policy.egress_enforcer import DEFAULT_CURSOR_DESTINATIONS
 from engineering_os.infrastructure.evidence import ERROR, SYNTHETIC, UNAVAILABLE
 
@@ -49,7 +53,9 @@ class BrokerInstance:
     started_at: str
     stopped_at: Optional[str] = None
     cleanup_verified: bool = False
-    observations: List[Dict[str, Any]] = field(default_factory=list)
+    observation_count: int = 0
+    stop_lock: Any = field(default_factory=threading.Lock, repr=False)
+    stop_result: Optional[Dict[str, Any]] = field(default=None, repr=False)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -61,7 +67,7 @@ class BrokerInstance:
             "started_at": self.started_at,
             "stopped_at": self.stopped_at,
             "cleanup_verified": self.cleanup_verified,
-            "observation_count": len(self.observations),
+            "observation_count": self.observation_count,
         }
 
 
@@ -81,6 +87,9 @@ class BrokerRuntime:
         max_tunnel_bytes: int = 4 * 1024 * 1024,
         max_request_bytes: int = 64 * 1024,
         root: Optional[Path] = None,
+        evidence_budget: BrokerEvidenceBudget = BrokerEvidenceBudget(),
+        header_timeout_seconds: float = 3.0,
+        shutdown_seconds: float = 2.0,
     ) -> None:
         self.connect_fn = open_upstream_fn or connect_fn or blocked_connect
         self.resolve_fn = resolve_fn
@@ -90,8 +99,11 @@ class BrokerRuntime:
         self.tunnel_deadline_seconds = tunnel_deadline_seconds
         self.max_tunnel_bytes = max_tunnel_bytes
         self.max_request_bytes = max_request_bytes
-        self.root = Path(root or (Path(tempfile.gettempdir()) / "eos-egress-brokers"))
-        self.root.mkdir(parents=True, exist_ok=True)
+        self.evidence_budget = evidence_budget
+        self.header_timeout_seconds = header_timeout_seconds
+        self.shutdown_seconds = shutdown_seconds
+        self.root = Path(root or (Path(tempfile.gettempdir()) / "eos-egress-brokers")).absolute()
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._active: Dict[str, TrustedEgressBroker] = {}
         self._instances: Dict[str, BrokerInstance] = {}
         self._lock = threading.RLock()
@@ -114,16 +126,22 @@ class BrokerRuntime:
             }
 
     def start(self, *, execution_id: str) -> BrokerInstance:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", execution_id):
+            raise RuntimeError("broker_execution_identity_invalid")
         with self._lock:
-            if execution_id in self._active:
+            if execution_id in self._instances:
                 raise RuntimeError("broker_already_active_for_execution")
             broker_id = new_id("broker")
             work = self.root / execution_id
-            if work.exists():
-                for child in work.iterdir():
-                    if child.is_file():
-                        child.unlink(missing_ok=True)
-            work.mkdir(parents=True, exist_ok=True)
+            if not self._owned_directory(self.root):
+                raise RuntimeError("broker_root_untrusted")
+            work.mkdir(mode=0o700, exist_ok=True)
+            if not self._owned_directory(work):
+                raise RuntimeError("broker_work_directory_untrusted")
+            # A prior supervisor may still own artifacts. Do not unlink or overwrite them.
+            with os.scandir(work) as entries:
+                if next(entries, None) is not None:
+                    raise RuntimeError("broker_work_directory_not_empty")
             os.chmod(work, 0o700)
             sock = work / "broker.sock"
             relay = write_tcp_uds_relay_script(work / "relay.py")
@@ -135,13 +153,18 @@ class BrokerRuntime:
                 tunnel_deadline_seconds=self.tunnel_deadline_seconds,
                 max_tunnel_bytes=self.max_tunnel_bytes,
                 max_connections=self.max_connections,
+                max_request_bytes=self.max_request_bytes,
+                header_timeout_seconds=self.header_timeout_seconds,
+                shutdown_seconds=self.shutdown_seconds,
+                evidence_budget=self.evidence_budget,
                 socket_path=str(sock),
             )
-            path = broker.start_unix_server(str(sock))
-            os.chmod(path, 0o600)
-            st = os.stat(path)
-            if st.st_mode & 0o077:
-                os.chmod(path, 0o600)
+            try:
+                path = broker.start_unix_server(str(sock))
+            except Exception:
+                relay.unlink(missing_ok=True)
+                work.rmdir()
+                raise
             instance = BrokerInstance(
                 broker_id=broker_id,
                 execution_id=execution_id,
@@ -160,53 +183,82 @@ class BrokerRuntime:
     def instance(self, execution_id: str) -> Optional[BrokerInstance]:
         return self._instances.get(execution_id)
 
-    def stop(self, execution_id: str) -> Dict[str, Any]:
+    @staticmethod
+    def _owned_directory(path: Path) -> bool:
+        info = path.lstat()
+        return (
+            stat.S_ISDIR(info.st_mode)
+            and info.st_uid == os.geteuid()
+            and not info.st_mode & 0o022
+            and path.resolve(strict=True) == path
+        )
+
+    def matches_mount_sources(self, execution_id: str, socket_path: str, relay_path: str) -> bool:
+        """Accept only the active broker's exact, host-created mount sources."""
         with self._lock:
-            broker = self._active.pop(execution_id, None)
             instance = self._instances.get(execution_id)
+            if instance is None or execution_id not in self._active or self._active[execution_id]._crashed:
+                return False
+            if (socket_path, relay_path) != (instance.socket_path, instance.relay_path):
+                return False
+            if any(char in socket_path or char in relay_path for char in ",\n\r\x00"):
+                return False
+            socket_file, relay_file = Path(socket_path), Path(relay_path)
+            try:
+                return (
+                    self._owned_directory(self.root)
+                    and self._owned_directory(Path(instance.work_dir))
+                    and socket_file.resolve(strict=True) == socket_file
+                    and relay_file.resolve(strict=True) == relay_file
+                    and socket_file.is_socket()
+                    and relay_file.is_file()
+                )
+            except (OSError, RuntimeError):
+                return False
+
+    def stop(self, execution_id: str, *, include_probe_evidence: bool = False) -> Dict[str, Any]:
+        with self._lock:
+            instance = self._instances.get(execution_id)
+        if instance is None:
+            return broker_cleanup_public({"shutdown_error": "broker_not_active"})
+        with instance.stop_lock:
+            with self._lock:
+                broker = self._active.get(execution_id)
             if broker is None:
-                return {
-                    "stopped": False,
-                    "reason": "not_active",
-                    "cleanup_verified": False,
-                    "evidence_class": UNAVAILABLE,
-                }
-            broker.mark_crashed()
-            broker.stop()
-            observations = broker.observations()
-            tunnel_stats = broker.tunnel_stats()
-            tunnel_events = broker.tunnel_events()
-            sock_gone = True
-            if instance and Path(instance.socket_path).exists():
-                try:
-                    Path(instance.socket_path).unlink()
-                except OSError:
-                    sock_gone = False
-            cleanup_ok = sock_gone
-            if instance:
-                instance.stopped_at = utc_now()
-                instance.observations = observations
-                instance.cleanup_verified = cleanup_ok
-                try:
-                    work = Path(instance.work_dir)
-                    if work.is_dir():
-                        for child in work.iterdir():
-                            if child.name == "relay.py":
-                                continue
-                            if child.is_file():
-                                child.unlink(missing_ok=True)
-                except OSError:
-                    cleanup_ok = False
-                    instance.cleanup_verified = False
-            return {
-                "stopped": True,
-                "cleanup_verified": cleanup_ok,
-                "observations": observations,
-                "tunnel_stats": tunnel_stats,
-                "tunnel_events": tunnel_events,
-                "instance": instance.to_dict() if instance else None,
-                "evidence_class": SYNTHETIC if cleanup_ok else ERROR,
-            }
+                return dict(instance.stop_result or {})
+            try:
+                lifecycle = broker.stop(remove_artifacts=lambda: self._remove_artifacts(instance))
+            except Exception:
+                lifecycle = {"shutdown_requested": True, "shutdown_error": "broker_shutdown_failed"}
+            lifecycle.update(broker.evidence_status())
+            lifecycle["cleanup_verified"] = True
+            result = broker_cleanup_public(lifecycle)
+            with self._lock:
+                instance.observation_count = result["observations_count"] or 0
+                instance.cleanup_verified = result["cleanup_verified"]
+                if lifecycle.get("artifacts_removed") is True:
+                    instance.stopped_at = utc_now()
+                    instance.stop_result = dict(result)
+                    self._active.pop(execution_id, None)
+            if include_probe_evidence:
+                result.update(
+                    observations=broker.observations(), tunnel_stats=broker.tunnel_stats(),
+                    tunnel_events=broker.tunnel_events(),
+                )
+            return result
+
+    @staticmethod
+    def _remove_artifacts(instance: BrokerInstance) -> bool:
+        work = Path(instance.work_dir)
+        try:
+            if not BrokerRuntime._owned_directory(work):
+                return False
+            for name in ("relay.py", "run.py", "transport.py"):
+                (work / name).unlink(missing_ok=True)
+            work.rmdir()
+            return True
+        except OSError:
+            return False
 
     def interrupt(self, execution_id: str) -> Dict[str, Any]:
         """Fail-closed interrupt without full cleanup (probe case)."""
@@ -217,10 +269,80 @@ class BrokerRuntime:
         return {
             "interrupted": True,
             "fail_closed": True,
-            "evaluate_api_cursor": broker.evaluate_destination(
-                "api.cursor.com", 443
-            ).to_dict(),
+            "evaluate_api_cursor": {
+                "allowed": False, "host": "api.cursor.com", "port": 443, "reason": "broker_crashed",
+            },
         }
+
+
+_CLEANUP_CHECKS = (
+    "shutdown_requested", "listener_stopped", "handlers_quiescent", "owned_sockets_closed",
+    "socket_removed", "artifacts_removed",
+    "listener_stopped_within_deadline", "handlers_completed_within_deadline",
+)
+_SHUTDOWN_ERRORS = {
+    "broker_not_active", "broker_handler_start_failed", "broker_handler_timeout",
+    "broker_handler_failed", "broker_listener_failed", "broker_socket_close_failed",
+    "broker_socket_remove_failed", "broker_shutdown_timeout", "broker_shutdown_failed",
+    "broker_artifact_cleanup_failed",
+}
+_OVERFLOW_REASONS = {
+    "broker_evidence_count_limit", "broker_evidence_byte_limit", "broker_request_field_limit",
+    "broker_request_byte_limit", "broker_resolution_limit", "broker_submission_limit",
+}
+
+
+def _valid_shutdown_deadline(value: object) -> bool:
+    return type(value) is float and math.isfinite(value) and value >= 0
+
+
+def broker_cleanup_verified(data: Dict[str, Any]) -> bool:
+    active = data.get("active_handlers")
+    return (
+        data.get("cleanup_verified") is True
+        and ("stopped" not in data or data["stopped"] is True)
+        and all(data.get(key) is True for key in _CLEANUP_CHECKS)
+        and _valid_shutdown_deadline(data.get("shutdown_deadline"))
+        and data.get("deadline_exceeded") is False
+        and data.get("shutdown_timeout_latched") is False
+        and type(active) is int and active == 0
+        and data.get("shutdown_error") is None
+        and not data.get("error")
+    )
+
+
+def broker_evidence_complete(data: Dict[str, Any]) -> bool:
+    return data.get("evidence_overflow") is False and data.get("overflow_reason") is None
+
+
+def broker_cleanup_public(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Use allowlisted lifecycle fields as the only public shutdown boundary."""
+    verified = broker_cleanup_verified(data)
+    overflow = not broker_evidence_complete(data)
+    result = {key: data.get(key) is True for key in _CLEANUP_CHECKS}
+    for key in ("active_handlers", "observations_count", "tunnel_stats_count",
+                "tunnel_events_count", "evidence_bytes", "admission_count"):
+        value = data.get(key)
+        result[key] = value if type(value) is int and 0 <= value < 2**31 else None
+    deadline = data.get("shutdown_deadline")
+    result["shutdown_deadline"] = deadline if _valid_shutdown_deadline(deadline) else None
+    for key in ("deadline_exceeded", "shutdown_timeout_latched"):
+        value = data.get(key)
+        result[key] = value if type(value) is bool else None
+    error, reason = data.get("shutdown_error"), data.get("overflow_reason")
+    if result["shutdown_timeout_latched"] is True or result["deadline_exceeded"] is True:
+        error = "broker_shutdown_timeout"
+    result.update(
+        stopped=result["listener_stopped"],
+        cleanup_verified=verified,
+        evidence_overflow=overflow,
+        shutdown_error=error if isinstance(error, str) and error in _SHUTDOWN_ERRORS
+        else None if verified else "broker_cleanup_unverified",
+        overflow_reason=reason if isinstance(reason, str) and reason in _OVERFLOW_REASONS
+        else "broker_evidence_unverified" if overflow else None,
+        evidence_class=SYNTHETIC if verified and not overflow else ERROR,
+    )
+    return result
 
 
 def cursor_proxy_env(*, relay_port: int = 18080) -> Dict[str, str]:

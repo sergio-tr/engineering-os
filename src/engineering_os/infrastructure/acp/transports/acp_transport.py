@@ -65,6 +65,9 @@ class AcpTransport(ABC):
         """Drain pending notifications/responses from the peer."""
         raise NotImplementedError
 
+    def finish_exchange(self) -> None:
+        """Check terminal transport state before recording protocol success."""
+
     def close(self) -> None:
         return None
 
@@ -366,6 +369,9 @@ class CursorAcpAdapter(AcpTransport):
 
     def poll(self) -> List[Dict[str, Any]]:
         return self.peer.poll()
+
+    def finish_exchange(self) -> None:
+        self.peer.finish_exchange()
 
     def close(self) -> None:
         self.peer.close()

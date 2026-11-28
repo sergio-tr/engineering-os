@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from engineering_os.domain.models import new_id, utc_now
 from engineering_os.infrastructure.evidence import ERROR, SYNTHETIC, UNAVAILABLE
+from engineering_os.infrastructure.runtime.oci.podman_launch import PodmanLaunchError, validate_image_operand
 from engineering_os.infrastructure.security.authorization.runtime_authorization import (
     AuthorizationError,
     RuntimeAuthorization,
@@ -94,6 +95,7 @@ class SandboxLauncher(ABC):
 
 def build_podman_argv(spec: SandboxExecutionSpec) -> List[str]:
     """Fixed-policy rootless Podman argv. Never interpolates untrusted shell."""
+    validate_image_operand(spec.image_ref)
     argv = [
         "podman",
         "run",
@@ -184,7 +186,11 @@ class PodmanAcpSandboxLauncher(SandboxLauncher):
             if spec.disk_limit_policy != "enforced_quota":
                 errors.append("disk_limit_unsupported")
                 errors = sorted(set(errors))
-        argv = build_podman_argv(spec)
+        try:
+            argv = build_podman_argv(spec)
+        except PodmanLaunchError:
+            argv = []
+            errors.append("invalid_image_operand")
         # Reject host HOME / credential / socket patterns in argv.
         joined = " ".join(argv)
         for bad in ("docker.sock", "podman.sock", "/home/", ".ssh", ".cursor"):
@@ -323,7 +329,7 @@ class RejectHostDirectLauncher(SandboxLauncher):
 def scan_argv_for_bypass(argv: Sequence[str]) -> List[str]:
     """Lightweight safety scan aligned with scripts/sandbox/assertions themes."""
     issues: List[str] = []
-    text = " ".join(argv)
+    text = " ".join(token for token in argv if token != "--env-host=false")
     for flag in ("--privileged", "--env-host", "--pid=host", "--ipc=host"):
         if flag in text:
             issues.append(f"forbidden_flag:{flag}")

@@ -13,9 +13,22 @@ import hashlib
 import os
 import re
 import shutil
-import subprocess
 import tempfile
 
+from engineering_os.infrastructure.runtime.oci.podman_capture import (
+    HOST_INFO, IMAGE_DIGEST, IMAGE_LIST, PodmanCaptureError, podman_json, podman_rootless,
+    podman_text,
+)
+from engineering_os.infrastructure.runtime.oci.podman_launch import (
+    ApprovedPodmanLaunch,
+    LocalPodmanImage,
+    PodmanBind,
+    PodmanLaunchError,
+    PodmanRunSpec,
+    inspect_podman_image,
+    is_immutable_image_ref,
+    validate_image_operand,
+)
 from engineering_os.domain.models import new_id, utc_now
 from engineering_os.infrastructure.acp.acp_fixture import FIXTURE_PROTOCOL_SUBSET, fixture_script_path
 from engineering_os.infrastructure.evidence import (
@@ -88,6 +101,7 @@ class FixturePlan:
     fixture_script: str
     mode: str
     blocked_reasons: List[str] = field(default_factory=list)
+    run_spec: Optional[PodmanRunSpec] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -114,57 +128,42 @@ def build_fixture_podman_argv(
     rm: bool = False,
 ) -> List[str]:
     """Fixed-policy argv for the EOS-08 ACP fixture workload. No shell interpolation."""
+    spec = _fixture_run_spec(
+        fixture_host_path=fixture_host_path, container_name=container_name,
+        limits=(memory_limit, cpu_limit, pids_limit), tmpfs_size=tmpfs_size,
+        network_mode=network_mode, remove=rm,
+    )
+    return _render_fixture_argv(spec, image_ref)
+
+
+def _fixture_run_spec(
+    *, fixture_host_path: str, container_name: str, limits: tuple[str, str, int],
+    tmpfs_size: str, network_mode: str, remove: bool = False,
+) -> PodmanRunSpec:
     if network_mode != "none":
         raise OciProcessError("network_must_be_none", code="network")
-    if not re.fullmatch(r"[0-9]+[kKmMgG]?", tmpfs_size):
+    if not re.fullmatch(r"[1-9][0-9]*[kKmMgG]?", tmpfs_size):
         raise OciProcessError("invalid_tmpfs_size", code="tmpfs")
     if not re.fullmatch(r"eos-acp-fix-[A-Za-z0-9._-]{4,80}", container_name):
         raise OciProcessError("invalid_container_name", code="name")
     fixture = Path(fixture_host_path).resolve()
     if not fixture.is_file():
         raise OciProcessError("fixture_script_missing", code="fixture")
-    argv = [
-        "podman",
-        "run",
-        "-i",
-        "--pull=never",
-        "--read-only",
-        "--network",
-        "none",
-        "--userns=keep-id",
-        "--user",
-        "65534:65534",
-        "--cap-drop",
-        "ALL",
-        "--security-opt",
-        "no-new-privileges",
-        "--memory",
-        memory_limit,
-        "--cpus",
-        cpu_limit,
-        "--pids-limit",
-        str(pids_limit),
-        "--tmpfs",
-        f"/tmp:rw,noexec,nosuid,size={tmpfs_size}",
-        "--mount",
-        f"type=bind,src={fixture},dst=/fixture/acp_fixture.sh,ro",
-        "--workdir",
-        "/tmp",
-        "--name",
-        container_name,
-        "-e",
-        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        "-e",
-        "HOME=/tmp",
-        "-e",
-        "LANG=C.UTF-8",
-    ]
-    if rm:
-        argv.append("--rm")
-    argv.extend([image_ref, "sh", "/fixture/acp_fixture.sh"])
-    bypass = scan_argv_for_bypass(argv)
-    if bypass:
-        raise OciProcessError(f"argv_bypass:{','.join(bypass)}", code="bypass")
+    return PodmanRunSpec(
+        name=container_name, workload=("sh", "/fixture/acp_fixture.sh"),
+        user="65534:65534", limits=limits, workdir="/tmp",
+        tmpfs=(f"/tmp:rw,noexec,nosuid,size={tmpfs_size}",),
+        binds=(PodmanBind(str(fixture), "/fixture/acp_fixture.sh"),),
+        guest_env=(("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+                   ("HOME", "/tmp"), ("LANG", "C.UTF-8")),
+        remove=remove,
+    )
+
+
+def _render_fixture_argv(spec: PodmanRunSpec, image_ref: str) -> List[str]:
+    argv = spec.argv(image_ref)
+    if scan_argv_for_bypass(argv):
+        raise OciProcessError("argv_bypass", code="bypass")
     return argv
 
 
@@ -262,19 +261,15 @@ class PodmanSandboxExecutor:
         blocked: List[str] = []
         if request.network_mode != "none":
             blocked.append("unapproved_network")
+        spec = None
         try:
-            argv = build_fixture_podman_argv(
-                image_ref=request.image_ref,
-                fixture_host_path=fixture,
-                container_name=name,
-                memory_limit=request.memory_limit,
-                cpu_limit=request.cpu_limit,
-                pids_limit=request.pids_limit,
-                tmpfs_size=request.tmpfs_size,
-                network_mode=request.network_mode,
-                rm=False,
+            spec = _fixture_run_spec(
+                fixture_host_path=fixture, container_name=name,
+                limits=(request.memory_limit, request.cpu_limit, request.pids_limit),
+                tmpfs_size=request.tmpfs_size, network_mode=request.network_mode,
             )
-        except OciProcessError as exc:
+            argv = _render_fixture_argv(spec, request.image_ref)
+        except (OciProcessError, PodmanLaunchError) as exc:
             blocked.append(str(exc))
             argv = []
         ready = self.readiness()
@@ -300,6 +295,7 @@ class PodmanSandboxExecutor:
             fixture_script=fixture,
             mode=mode,
             blocked_reasons=sorted(set(blocked)),
+            run_spec=spec,
         )
 
     def start(
@@ -311,6 +307,17 @@ class PodmanSandboxExecutor:
         owner_authorize_runtime_execution: bool = False,
         dry_run: bool = True,
     ) -> Dict[str, Any]:
+        if execute and not dry_run:
+            require_owner_execution_gates(
+                execute=execute, allow_phase_b=allow_phase_b,
+                owner_authorize_runtime_execution=owner_authorize_runtime_execution,
+            )
+            if (self.process_factory is None and self.allow_real_podman
+                    and not is_immutable_image_ref(request.image_ref)):
+                return {
+                    "action": "refused", "started": False,
+                    "failure_reason": "immutable_image_required", "evidence_class": ERROR,
+                }
         plan = self.plan(request)
         if dry_run or not execute:
             return {
@@ -319,11 +326,6 @@ class PodmanSandboxExecutor:
                 "started": False,
                 "evidence_class": SYNTHETIC_IN_MEMORY,
             }
-        require_owner_execution_gates(
-            execute=execute,
-            allow_phase_b=allow_phase_b,
-            owner_authorize_runtime_execution=owner_authorize_runtime_execution,
-        )
         if plan.blocked_reasons and not self.process_factory:
             return {
                 "action": "refused",
@@ -342,7 +344,13 @@ class PodmanSandboxExecutor:
                     "real_podman_disabled_in_executor_config",
                     code="podman_disabled",
                 )
-            handle = self._spawn_podman(plan, request)
+            try:
+                handle = self._spawn_podman(plan, request)
+            except PodmanLaunchError as exc:
+                return {
+                    "action": "refused", "plan": plan.to_dict(), "started": False,
+                    "failure_reason": str(exc), "evidence_class": ERROR,
+                }
             evidence_class = SYNTHETIC_OCI_EXECUTED
             mode = "PODMAN"
         self.last_handle = handle
@@ -360,9 +368,18 @@ class PodmanSandboxExecutor:
     def _spawn_podman(
         self, plan: FixturePlan, request: FixtureLaunchRequest
     ) -> SubprocessOciHandle:
-        # Real path — not invoked by automated tests in EOS-08.
-        name = f"eos-acp-fix-{request.execution_id[-12:]}"
-        handle, _ = SubprocessOciHandle.start_podman(plan.argv, container_name=name)
+        if not is_immutable_image_ref(request.image_ref):
+            raise PodmanLaunchError("immutable_image_required")
+        if plan.run_spec is None or plan.argv != _render_fixture_argv(plan.run_spec, request.image_ref):
+            raise PodmanLaunchError("launch_plan_mismatch")
+        image = LocalPodmanImage.verify(request.image_ref, inspect_podman_image(request.image_ref))
+        for expected in (self.expected_image_digest, request.image_digest):
+            if expected is not None:
+                image.require_manifest(expected)
+        launch = ApprovedPodmanLaunch(plan.run_spec, image)
+        handle, _ = SubprocessOciHandle.start_podman(
+            plan.run_spec.argv(image.image_id), launch=launch,
+        )
         return handle
 
 
@@ -386,48 +403,21 @@ def probe_podman_runtime() -> Dict[str, Any]:
             "image_digest": None,
             "error": "podman_missing",
         }
-    rootless: Optional[bool] = None
     try:
-        info_proc = subprocess.run(
-            ["podman", "info", "--format", "json"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        if info_proc.returncode == 0 and info_proc.stdout.strip():
-            import json as _json
-
-            info = _json.loads(info_proc.stdout)
-            host = info.get("host") if isinstance(info.get("host"), dict) else {}
-            security = host.get("security") if isinstance(host.get("security"), dict) else {}
-            if "rootless" in security:
-                rootless = bool(security.get("rootless"))
-            elif "rootless" in host:
-                rootless = bool(host.get("rootless"))
-    except Exception as exc:  # noqa: BLE001
+        rootless = podman_rootless(podman_json(["info", "--format", "json"], HOST_INFO))
+        image_ref = resolve_local_fixture_image()
+        digest = None
+        if image_ref:
+            digest = podman_text(
+                ["image", "inspect", "--format", "{{.Digest}}", image_ref], IMAGE_DIGEST,
+            ).strip()
+            if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                raise PodmanCaptureError("podman_invalid_digest")
+    except PodmanCaptureError as exc:
         return {
-            "rootless": None,
-            "image_present": False,
-            "image_ref": None,
-            "image_digest": None,
-            "error": f"podman_info_failed:{exc}",
+            "rootless": None, "image_present": False, "image_ref": None, "image_digest": None,
+            "error": str(exc),
         }
-    image_ref = resolve_local_fixture_image()
-    digest = None
-    if image_ref:
-        try:
-            dig = subprocess.run(
-                ["podman", "image", "inspect", "--format", "{{.Digest}}", image_ref],
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-            if dig.returncode == 0:
-                digest = (dig.stdout or "").strip() or None
-        except Exception:
-            digest = None
     return {
         "rootless": rootless,
         "image_present": bool(image_ref),
@@ -438,25 +428,18 @@ def probe_podman_runtime() -> Dict[str, Any]:
 
 def resolve_local_fixture_image() -> Optional[str]:
     """Pick an exact local alpine/busybox image ref; never pull."""
-    try:
-        listed = subprocess.run(
-            ["podman", "images", "--format", "{{.Repository}}:{{.Tag}}"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-    except Exception:
-        return None
-    if listed.returncode != 0:
-        return None
-    names = [ln.strip() for ln in (listed.stdout or "").splitlines() if ln.strip()]
+    listed = podman_text(["images", "--format", "{{.Repository}}:{{.Tag}}"], IMAGE_LIST)
+    names = [line.strip() for line in listed.splitlines() if line.strip()]
     preferred: List[str] = []
     for name in names:
         lower = name.lower()
         if lower.endswith(":<none>") or lower.endswith(":none"):
             continue
         if "alpine" in lower or "busybox" in lower:
+            try:
+                validate_image_operand(name)
+            except PodmanLaunchError:
+                raise PodmanCaptureError("podman_invalid_image_listing") from None
             preferred.append(name)
     # Prefer alpine over busybox, then shorter/more specific tags.
     preferred.sort(key=lambda n: (0 if "alpine" in n.lower() else 1, len(n)))

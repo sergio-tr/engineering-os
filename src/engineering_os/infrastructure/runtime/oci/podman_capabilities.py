@@ -11,7 +11,10 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple
 import re
 import shutil
-import subprocess
+
+from engineering_os.infrastructure.runtime.oci.podman_capture import (
+    HOST_INFO, VERSION, PodmanCaptureError, podman_json, podman_rootless, podman_text,
+)
 
 
 PASTA_MIN_VERSION = (4, 4, 1)
@@ -100,59 +103,22 @@ def probe_podman_capabilities(
             error="podman_missing",
         )
 
-    version_text = ""
+    version = None
+    rootless = None
+    error = None
     try:
-        if version_runner:
-            version_text = version_runner()
-        else:
-            proc = subprocess.run(
-                ["podman", "--version"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            version_text = (proc.stdout or proc.stderr or "").strip()
-    except Exception as exc:  # noqa: BLE001
-        return PodmanCapabilities(
-            podman_path=podman_path,
-            version=None,
-            rootless=None,
-            pasta_binary_present=pasta_bin,
-            passt_binary_present=passt_bin,
-            pasta_network_mode_supported=False,
-            network_none_supported=True,  # historical EOS-08 path works on 3.4.4
-            error=f"version_probe_failed:{exc}",
-        )
-
-    version = parse_podman_version(version_text)
-    rootless: Optional[bool] = None
-    try:
-        if info_runner:
-            info = info_runner()
-        else:
-            proc = subprocess.run(
-                ["podman", "info", "--format", "json"],
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-            info = {}
-            if proc.returncode == 0 and proc.stdout.strip():
-                import json as _json
-
-                info = _json.loads(proc.stdout)
-        host = info.get("host") if isinstance(info.get("host"), dict) else {}
-        security = host.get("security") if isinstance(host.get("security"), dict) else {}
-        if "rootless" in security:
-            rootless = bool(security.get("rootless"))
-        elif "rootless" in host:
-            rootless = bool(host.get("rootless"))
+        version_text = version_runner() if version_runner else podman_text(["--version"], VERSION)
+        version = parse_podman_version(version_text)
+        if version is None:
+            raise PodmanCaptureError("podman_invalid_version")
+        info = info_runner() if info_runner else podman_json(["info", "--format", "json"], HOST_INFO)
+        rootless = podman_rootless(info)
+    except PodmanCaptureError as exc:
+        error = str(exc)
     except Exception:
-        rootless = None
+        error = "podman_capability_probe_failed"
 
-    pasta_supported = version_at_least(version, PASTA_MIN_VERSION)
+    pasta_supported = error is None and version_at_least(version, PASTA_MIN_VERSION)
     return PodmanCapabilities(
         podman_path=podman_path,
         version=version,
@@ -160,6 +126,6 @@ def probe_podman_capabilities(
         pasta_binary_present=pasta_bin,
         passt_binary_present=passt_bin,
         pasta_network_mode_supported=pasta_supported,
-        network_none_supported=True,
-        error=None,
+        network_none_supported=error is None,
+        error=error,
     )
