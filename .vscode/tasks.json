@@ -1,0 +1,73 @@
+{
+    "version": "2.0.0",
+    "presentation": {
+        "echo": false,
+        "reveal": "always",
+        "focus": false,
+        "panel": "dedicated",
+        "group": "engineering-os-terminals",
+        "showReuseMessage": false,
+        "close": false
+    },
+    "tasks": [
+        {
+            "label": "Engineering OS: Initialize workspace",
+            "dependsOn": [
+                "Engineering OS",
+                "Local Agent Lab"
+            ],
+            "dependsOrder": "parallel",
+            "runOptions": {
+                "runOn": "folderOpen",
+                "instanceLimit": 1
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "Engineering OS",
+            "type": "process",
+            "command": "/bin/bash",
+            "args": [
+                "-ilc",
+                "cd \"$HOME/github/engineering-os\" && exec bash -i"
+            ],
+            "windows": {
+                "command": "wsl.exe",
+                "args": [
+                    "--",
+                    "bash",
+                    "-ilc",
+                    "cd \"$HOME/github/engineering-os\" && exec bash -i"
+                ]
+            },
+            "runOptions": {
+                "instanceLimit": 1
+            },
+            "isBackground": true,
+            "problemMatcher": []
+        },
+        {
+            "label": "Local Agent Lab",
+            "type": "process",
+            "command": "/bin/bash",
+            "args": [
+                "-ilc",
+                "cd \"$HOME/github/agent-runtime-lab\" && opencode --model ollama/qwen3:8b; exec bash -i"
+            ],
+            "windows": {
+                "command": "wsl.exe",
+                "args": [
+                    "--",
+                    "bash",
+                    "-ilc",
+                    "cd \"$HOME/github/agent-runtime-lab\" && opencode --model ollama/qwen3:8b; exec bash -i"
+                ]
+            },
+            "runOptions": {
+                "instanceLimit": 1
+            },
+            "isBackground": true,
+            "problemMatcher": []
+        }
+    ]
+}
