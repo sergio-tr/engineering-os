@@ -1,0 +1,7 @@
+{
+    "task.allowAutomaticTasks": "on",
+    "terminal.integrated.enablePersistentSessions": true,
+    "terminal.integrated.persistentSessionReviveProcess": "onExitAndWindowClose",
+    "terminal.integrated.scrollback": 100000,
+    "terminal.integrated.hideOnStartup": "never"
+}
