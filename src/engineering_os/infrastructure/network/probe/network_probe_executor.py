@@ -334,7 +334,7 @@ def main() -> int:
         ("ip_literal", "1.2.3.4", 443, "ip_literal_bypass_denied"),
     )
     for case, host, port, expected_reason_substr in denied_cases:
-        req = f"req-{case}-{uuid.uuid4().hex[:8]}"
+        req = f"req-{case.replace('_', '-')}-{uuid.uuid4().hex[:8]}"
         result = https_connect_probe(
             proxy_host="127.0.0.1",
             proxy_port=PORT,
