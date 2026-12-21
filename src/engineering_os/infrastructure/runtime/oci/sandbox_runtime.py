@@ -10,6 +10,12 @@ import platform
 import subprocess
 import tempfile
 
+from engineering_os.infrastructure.runtime.oci.podman_capture import (
+    HOST_INFO,
+    PodmanCaptureError,
+    podman_json,
+    podman_rootless,
+)
 from engineering_os.infrastructure.runtime.oci.podman_environment import podman_host_env
 from engineering_os.infrastructure.runtime.oci.podman_launch import (
     ApprovedPodmanLaunch,
@@ -18,10 +24,29 @@ from engineering_os.infrastructure.runtime.oci.podman_launch import (
     PodmanRunSpec,
     inspect_podman_image,
 )
-from engineering_os.infrastructure.runtime.oci.sandbox_policy import verify_inspected_controls
+from engineering_os.infrastructure.runtime.oci.sandbox_capture import capture_bounded_process
+from engineering_os.infrastructure.runtime.oci.sandbox_policy import (
+    observe_host_proc_capabilities,
+    verify_created_controls,
+)
 
 
 OUTPUT_LIMIT = 64 * 1024
+_CLEANUP_HOLD = False
+
+
+def further_probes_blocked() -> bool:
+    return _CLEANUP_HOLD
+
+
+def _hold_further_probes() -> None:
+    global _CLEANUP_HOLD
+    _CLEANUP_HOLD = True
+
+
+def reset_cleanup_hold_for_tests() -> None:
+    global _CLEANUP_HOLD
+    _CLEANUP_HOLD = False
 
 
 def _run(argv: Sequence[str], *, timeout: float, env: Optional[Mapping[str, str]] = None) -> subprocess.CompletedProcess[str]:
@@ -33,6 +58,20 @@ def _run(argv: Sequence[str], *, timeout: float, env: Optional[Mapping[str, str]
         check=False,
         env=dict(env) if env is not None else podman_host_env(),
     )
+
+
+def require_rootless() -> dict[str, Any]:
+    try:
+        info = podman_json(["info", "--format", "json"], HOST_INFO)
+    except PodmanCaptureError as exc:
+        raise PodmanLaunchError(str(exc)) from None
+    try:
+        rootless = podman_rootless(info)
+    except PodmanCaptureError as exc:
+        raise PodmanLaunchError(str(exc)) from None
+    if rootless is not True:
+        raise PodmanLaunchError("rootless_runtime_required")
+    return {"rootless": True}
 
 
 def container_presence(name_or_id: str) -> dict[str, Any]:
@@ -52,7 +91,7 @@ def container_presence(name_or_id: str) -> dict[str, Any]:
     }
 
 
-def inspect_container(name_or_id: str) -> dict[str, Any]:
+def inspect_container(name_or_id: str, **expected: Any) -> dict[str, Any]:
     try:
         completed = _run(["podman", "inspect", name_or_id, "--format", "json"], timeout=15)
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -69,15 +108,20 @@ def inspect_container(name_or_id: str) -> dict[str, Any]:
         payload = payload[0]
     if not isinstance(payload, dict):
         return {"ok": False, "error": "inspect_payload_invalid"}
-    verified = verify_inspected_controls(payload)
+    verified = verify_created_controls(payload, **expected)
     state = payload.get("State") if isinstance(payload.get("State"), dict) else {}
+    pid = state.get("Pid")
+    behavioral = None
+    if state.get("Status") == "running" and type(pid) is int and pid > 1:
+        behavioral = observe_host_proc_capabilities(pid)
     return {
         "ok": True,
         "payload": payload,
         "verified": verified,
+        "behavioral_caps": behavioral,
         "id": payload.get("Id"),
         "name": str(payload.get("Name") or "").lstrip("/"),
-        "pid": state.get("Pid"),
+        "pid": pid,
         "status": state.get("Status"),
         "started_at": state.get("StartedAt"),
         "exit_code": state.get("ExitCode"),
@@ -86,19 +130,17 @@ def inspect_container(name_or_id: str) -> dict[str, Any]:
 
 def runtime_identity() -> dict[str, Any]:
     version = _run(["podman", "version", "--format", "{{.Client.Version}}"], timeout=10)
-    info = _run(["podman", "info", "--format", "json"], timeout=15)
     parsed: dict[str, Any] = {}
-    if info.returncode == 0:
-        try:
-            raw = json.loads(info.stdout)
-            host = raw.get("host") or raw.get("Host") or {}
-            parsed = {
-                "rootless": bool((host.get("security") or {}).get("rootless")),
-                "cgroup_version": host.get("cgroupVersion") or host.get("cgroup_version"),
-                "cgroup_manager": host.get("cgroupManager") or host.get("cgroup_manager"),
-            }
-        except json.JSONDecodeError:
-            parsed = {"info_parse_error": True}
+    try:
+        raw = podman_json(["info", "--format", "json"], HOST_INFO)
+        host = raw.get("host") or raw.get("Host") or {}
+        parsed = {
+            "rootless": podman_rootless(raw),
+            "cgroup_version": host.get("cgroupVersion") or host.get("cgroup_version"),
+            "cgroup_manager": host.get("cgroupManager") or host.get("cgroup_manager"),
+        }
+    except (PodmanCaptureError, AttributeError):
+        parsed = {"info_parse_error": True, "rootless": None}
     return {
         "podman_version": (version.stdout or "").strip(),
         "kernel": platform.release(),
@@ -132,20 +174,87 @@ def remove_container(name_or_id: str, *, force: bool = False) -> dict[str, Any]:
     }
 
 
-def start_approved_spec(spec: PodmanRunSpec, image_id: str) -> dict[str, Any]:
+def _cleanup_owned(container_id: str, name: str) -> dict[str, Any]:
+    cleanup = {
+        "container_id": container_id,
+        "container_absent": False,
+        "inspect_error": False,
+        "force": False,
+    }
+    target = container_id or name
+    presence = container_presence(target)
+    if presence.get("state") == "present":
+        removed = remove_container(target, force=False)
+        if not removed.get("removed"):
+            _run(["podman", "stop", "-t", "2", target], timeout=10)
+            removed = remove_container(target, force=True)
+            cleanup["force"] = True
+        cleanup.update(removed)
+    elif presence.get("state") == "inspect_error":
+        cleanup["inspect_error"] = True
+    after_id = container_presence(container_id) if container_id else {"state": "inspect_error"}
+    after_name = container_presence(name)
+    cleanup["presence_after"] = after_id
+    cleanup["presence_after_name"] = after_name
+    cleanup["container_absent"] = after_id.get("state") == "absent" and after_name.get("state") == "absent"
+    cleanup["inspect_error"] = bool(
+        cleanup.get("inspect_error")
+        or after_id.get("state") == "inspect_error"
+        or after_name.get("state") == "inspect_error"
+    )
+    if not cleanup["container_absent"] or cleanup["inspect_error"]:
+        _hold_further_probes()
+    return cleanup
+
+
+def _create_verified(spec: PodmanRunSpec, image_id: str) -> dict[str, Any]:
+    if further_probes_blocked():
+        raise PodmanLaunchError("further_probes_blocked_cleanup_unverified")
+    require_rootless()
     image = LocalPodmanImage.verify(image_id, inspect_podman_image(image_id))
-    argv = spec.argv(image.image_id)
-    ApprovedPodmanLaunch(spec, image).verify(argv)
+    argv = spec.create_argv(image.image_id)
+    ApprovedPodmanLaunch(spec, image).verify_create(argv)
     before = container_presence(spec.name)
     if before.get("state") != "absent":
         raise PodmanLaunchError("container_name_collision_or_unverified")
+    try:
+        created = _run(argv, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise PodmanLaunchError("container_create_failed") from exc
+    container_id = (created.stdout or "").strip()
+    if created.returncode != 0 or len(container_id) != 64:
+        raise PodmanLaunchError("container_create_failed")
+    inspect_result = inspect_container(
+        container_id,
+        expected_user=spec.user,
+        expected_image_id=image.image_id,
+        expected_memory=spec.limits[0],
+        expected_pids=spec.limits[2],
+    )
+    verified = inspect_result.get("verified") or {}
+    if not inspect_result.get("ok") or not verified.get("ok"):
+        _cleanup_owned(container_id, spec.name)
+        raise PodmanLaunchError("mandatory_control_unverified")
+    return {
+        "argv": argv,
+        "image": {"image_id": image.image_id, "manifest_digest": image.manifest_digest},
+        "container_id": container_id,
+        "inspect_created": inspect_result,
+        "spec": spec,
+    }
+
+
+def start_approved_spec(spec: PodmanRunSpec, image_id: str) -> dict[str, Any]:
+    created = _create_verified(spec, image_id)
+    start_argv = spec.start_argv(created["container_id"])
     proc = subprocess.Popen(
-        argv,
+        start_argv,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=podman_host_env(),
     )
-    return {"proc": proc, "argv": argv, "image": {"image_id": image.image_id, "manifest_digest": image.manifest_digest}}
+    return {**created, "proc": proc, "start_argv": start_argv}
 
 
 def finish_started_spec(
@@ -157,43 +266,31 @@ def finish_started_spec(
     inspect_while_running: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     proc = started["proc"]
-    timed_out = False
-    try:
-        stdout_b, stderr_b = proc.communicate(timeout=timeout)
-        exit_code = proc.returncode
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        proc.kill()
-        stdout_b, stderr_b = proc.communicate(timeout=5)
-        exit_code = proc.returncode
-    stdout = (stdout_b or b"")[:output_limit].decode("utf-8", "replace")
-    stderr = (stderr_b or b"")[:output_limit].decode("utf-8", "replace")
-    truncated = len(stdout_b or b"") > output_limit or len(stderr_b or b"") > output_limit
-    inspect_result = inspect_while_running or inspect_container(spec.name)
-    cleanup = {"container_absent": False, "inspect_error": False, "force": False}
-    presence = container_presence(spec.name)
-    if presence.get("state") == "present":
-        removed = remove_container(spec.name, force=False)
-        if not removed.get("removed"):
-            removed = remove_container(spec.name, force=True)
-            cleanup["force"] = True
-        cleanup.update(removed)
-    elif presence.get("state") == "inspect_error":
-        cleanup["inspect_error"] = True
-    after = container_presence(spec.name)
-    cleanup["presence_after"] = after
-    cleanup["container_absent"] = after.get("state") == "absent"
-    cleanup["inspect_error"] = bool(cleanup.get("inspect_error") or after.get("state") == "inspect_error")
+    container_id = str(started.get("container_id") or "")
+    captured = capture_bounded_process(proc, timeout=timeout, output_limit=output_limit)
+    inspect_result = inspect_while_running or started.get("inspect_created") or inspect_container(container_id or spec.name)
+    if captured.get("output_overflow") or captured.get("timed_out") or captured.get("read_error"):
+        _run(["podman", "kill", container_id or spec.name], timeout=10)
+    cleanup = _cleanup_owned(container_id, spec.name)
+    stdout = captured["stdout"].decode("utf-8", "replace")
+    stderr = captured["stderr"].decode("utf-8", "replace")
     return {
-        "argv": started["argv"],
-        "exit_code": exit_code,
-        "timed_out": timed_out,
+        "argv": started.get("start_argv") or started.get("argv"),
+        "create_argv": started.get("argv"),
+        "container_id": container_id,
+        "exit_code": captured.get("exit_code"),
+        "timed_out": captured.get("timed_out"),
         "stdout": stdout,
         "stderr": stderr,
-        "output_truncated": truncated,
+        "output_truncated": captured.get("output_truncated"),
+        "output_overflow": captured.get("output_overflow"),
+        "read_error": captured.get("read_error"),
+        "retained_bytes": captured.get("retained_bytes"),
         "inspect": inspect_result,
+        "inspect_created": started.get("inspect_created"),
         "cleanup": cleanup,
         "image": started["image"],
+        "further_probes_blocked": further_probes_blocked(),
     }
 
 
@@ -204,9 +301,6 @@ def run_approved_spec(
     timeout: float,
     output_limit: int = OUTPUT_LIMIT,
 ) -> dict[str, Any]:
-    image = LocalPodmanImage.verify(image_id, inspect_podman_image(image_id))
-    argv = spec.argv(image.image_id)
-    ApprovedPodmanLaunch(spec, image).verify(argv)
     started = start_approved_spec(spec, image_id)
     return finish_started_spec(started, spec, timeout=timeout, output_limit=output_limit)
 

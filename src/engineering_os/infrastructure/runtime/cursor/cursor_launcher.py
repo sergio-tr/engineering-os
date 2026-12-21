@@ -179,6 +179,7 @@ def _cursor_run_spec(
             "/runtime/egress:rw,size=8m",
         ),
         binds=tuple(binds), guest_env=tuple(env.items()),
+        allow_broker_socket=broker_sources is not None,
     )
 
 

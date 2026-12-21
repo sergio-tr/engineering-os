@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""WP-02 bounded synthetic sandbox probe catalog runner.
+"""WP-02/WP-02A bounded synthetic sandbox probe catalog runner.
 
 Requires the Owner triple gate. Does not change the SANDBOX gate.
 """
@@ -9,6 +9,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -21,32 +23,115 @@ from engineering_os.infrastructure.runtime.oci.podman_executor import (  # noqa:
     OwnerGateError,
     require_owner_execution_gates,
 )
+from engineering_os.infrastructure.runtime.oci.sandbox_evidence import (  # noqa: E402
+    validate_evidence_record,
+)
+from engineering_os.infrastructure.runtime.oci.sandbox_policy import EVIDENCE_SCHEMA  # noqa: E402
 from engineering_os.infrastructure.runtime.oci.sandbox_probes import (  # noqa: E402
     CATALOG,
+    MANDATORY_TEST_IDS,
     probe_functional,
 )
 from engineering_os.infrastructure.runtime.oci.sandbox_runtime import (  # noqa: E402
     disposable_dir,
+    further_probes_blocked,
     image_identity,
     runtime_identity,
 )
 
 
+EVIDENCE_ROOT = Path.home() / ".local/share/engineering-os/evidence/m03-02"
+
+
+class CatalogError(ValueError):
+    pass
+
+
+def _git(args: list[str]) -> str:
+    completed = subprocess.run(
+        ["git", "-C", str(ROOT), *args],
+        capture_output=True, text=True, check=False,
+    )
+    if completed.returncode != 0:
+        raise CatalogError("git_identity_command_failed:" + " ".join(args))
+    return (completed.stdout or "").strip()
+
+
 def implementation_identity() -> dict[str, str]:
-    import subprocess
+    commit = _git(["rev-parse", "HEAD"])
+    tree = _git(["rev-parse", "HEAD^{tree}"])
+    branch = _git(["rev-parse", "--abbrev-ref", "HEAD"])
+    status = _git(["status", "--porcelain"])
+    unexpected = []
+    for line in status.splitlines():
+        path = line[3:] if len(line) > 3 else line
+        if path != "HANDOFF.md":
+            unexpected.append(line)
+    if unexpected:
+        raise CatalogError("working_tree_not_clean")
+    if len(commit) != 40 or len(tree) != 40:
+        raise CatalogError("git_identity_malformed")
+    return {"commit": commit, "tree": tree, "branch": branch, "dirty": False}
 
-    def git(*args: str) -> str:
-        completed = subprocess.run(
-            ["git", "-C", str(ROOT), *args],
-            capture_output=True, text=True, check=False,
-        )
-        return (completed.stdout or "").strip()
 
-    return {
-        "commit": git("rev-parse", "HEAD"),
-        "tree": git("rev-parse", "HEAD^{tree}"),
-        "branch": git("rev-parse", "--abbrev-ref", "HEAD"),
-    }
+def parse_test_selection(raw: str) -> tuple[str, ...]:
+    if raw == "ALL":
+        return MANDATORY_TEST_IDS
+    if not raw.strip():
+        raise CatalogError("empty_test_selection")
+    items = [item.strip() for item in raw.split(",")]
+    if any(not item for item in items):
+        raise CatalogError("empty_test_selection")
+    if len(items) != len(set(items)):
+        raise CatalogError("duplicate_test_selection")
+    unknown = [item for item in items if item not in MANDATORY_TEST_IDS]
+    if unknown:
+        raise CatalogError("unknown_test_selection")
+    if tuple(items) != MANDATORY_TEST_IDS and set(items) != set(MANDATORY_TEST_IDS):
+        raise CatalogError("incomplete_test_selection")
+    return MANDATORY_TEST_IDS
+
+
+def prepare_evidence_dir(path: Path) -> Path:
+    evidence_dir = path if path.is_absolute() else Path.cwd() / path
+    if evidence_dir.exists() or evidence_dir.is_symlink():
+        raise CatalogError("evidence_dir_exists")
+    parent = evidence_dir.parent
+    if parent.is_symlink() or evidence_dir.is_symlink():
+        raise CatalogError("evidence_path_symlink")
+    try:
+        evidence_dir.resolve().relative_to(EVIDENCE_ROOT.resolve())
+    except ValueError as exc:
+        raise CatalogError("evidence_path_not_private") from exc
+    if not parent.exists() or parent.is_symlink():
+        raise CatalogError("evidence_parent_invalid")
+    evidence_dir.mkdir(mode=0o700)
+    os.chmod(evidence_dir, 0o700)
+    mode = evidence_dir.stat().st_mode
+    if evidence_dir.is_symlink() or not stat.S_ISDIR(mode):
+        raise CatalogError("evidence_path_not_directory")
+    return evidence_dir
+
+
+def write_exclusive(path: Path, payload: str) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(payload)
+
+
+def catalog_verdict(results: list[dict]) -> str:
+    by_id = {item.get("test_id"): item.get("verdict") for item in results}
+    if set(by_id) != set(MANDATORY_TEST_IDS) or len(results) != len(MANDATORY_TEST_IDS):
+        return "FAIL"
+    verdicts = [by_id[test_id] for test_id in MANDATORY_TEST_IDS]
+    if any(item == "FAIL" for item in verdicts):
+        return "FAIL"
+    if any(item in {"BLOCKED", "NOT_TESTED", None} for item in verdicts):
+        return "BLOCKED"
+    if all(item == "PASS" for item in verdicts):
+        return "PASS"
+    return "FAIL"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -63,54 +148,85 @@ def main(argv: list[str] | None = None) -> int:
             allow_phase_b=args.allow_phase_b,
             owner_authorize_runtime_execution=args.owner_authorize_runtime_execution,
         )
-    except OwnerGateError as exc:
+        selected = parse_test_selection(args.tests)
+        evidence_dir = prepare_evidence_dir(Path(args.evidence_dir))
+        identity = implementation_identity()
+    except (OwnerGateError, CatalogError) as exc:
         print(json.dumps({"verdict": "BLOCKED", "reason": str(exc)}, indent=2))
         return 2
 
-    evidence_dir = Path(args.evidence_dir)
-    evidence_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(evidence_dir, 0o700)
-    identity = implementation_identity()
     runtime = runtime_identity()
     images = {
         "alpine": image_identity("bf8527eb54c3680e728d5b4b383a8ba730d72dae7236fbc8dff97ed6b224a731"),
         "python": image_identity("4076016aea5420e5c87eb52280edfc527ace1ce31dc1c9288b1cc4ef9a0e8905"),
     }
-    (evidence_dir / "runtime-identity.json").write_text(
+    write_exclusive(
+        evidence_dir / "runtime-identity.json",
         json.dumps({"implementation": identity, "runtime": runtime, "images": images}, indent=2) + "\n",
-        encoding="utf-8",
     )
-    selected = None if args.tests == "ALL" else set(args.tests.split(","))
     results = []
+    stopped = None
     with disposable_dir("eos-wp02-fixtures-") as fixture_root:
         ctx = {"identity": identity, "runtime": runtime, "fixture_root": fixture_root}
         for test_id, probe in CATALOG:
-            if selected is not None and test_id not in selected:
+            if test_id not in selected:
                 continue
-            record = probe(ctx)
-            results.append(record)
-            (evidence_dir / f"{test_id}.json").write_text(
-                json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8",
-            )
-            if record.get("verdict") == "FAIL" and test_id in {"P-QUOTA", "P-SSH", "P-GH", "P-PIDIPC"}:
+            if further_probes_blocked():
+                stopped = "cleanup_unverified"
                 break
-        if selected is None or any(item.startswith("P-FUNC") for item in selected):
+            record = probe(ctx)
+            problems = validate_evidence_record(record)
+            if problems:
+                record = dict(record)
+                record["verdict"] = "FAIL"
+                record["validation_problems"] = problems
+            results.append(record)
+            write_exclusive(
+                evidence_dir / f"{test_id}.json",
+                json.dumps(record, indent=2, sort_keys=True) + "\n",
+            )
+            cleanup = record.get("cleanup") or {}
+            if (
+                record.get("verdict") == "FAIL"
+                or further_probes_blocked()
+                or cleanup.get("container_absent") is not True
+                or cleanup.get("inspect_error")
+            ):
+                stopped = "containment_or_cleanup_failure"
+                break
+        if stopped is None:
             for record in probe_functional(ctx):
+                problems = validate_evidence_record(record)
+                if problems:
+                    record = dict(record)
+                    record["verdict"] = "FAIL"
+                    record["validation_problems"] = problems
                 results.append(record)
-                (evidence_dir / f"{record['test_id']}.json").write_text(
-                    json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8",
+                write_exclusive(
+                    evidence_dir / f"{record['test_id']}.json",
+                    json.dumps(record, indent=2, sort_keys=True) + "\n",
                 )
+                if record.get("verdict") in {"FAIL", "BLOCKED"} or further_probes_blocked():
+                    stopped = "functional_containment_or_cleanup_failure"
+                    break
+    overall = catalog_verdict(results)
+    if stopped and overall == "PASS":
+        overall = "BLOCKED"
     summary = {
-        "schema": "eos.sandbox.evidence.v2",
+        "schema": EVIDENCE_SCHEMA,
         "sandbox_gate": "NOT_TESTED",
         "implementation": identity,
         "runtime": runtime,
+        "overall": overall,
+        "stopped": stopped,
         "results": [{"test_id": item["test_id"], "verdict": item["verdict"]} for item in results],
     }
-    (evidence_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    write_exclusive(evidence_dir / "summary.json", json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
-    if any(item["verdict"] == "FAIL" for item in results):
+    if overall == "FAIL":
         return 1
+    if overall != "PASS":
+        return 2
     return 0
 
 

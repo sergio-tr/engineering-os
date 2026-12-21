@@ -123,47 +123,30 @@ class EvidenceSchemaTests(unittest.TestCase):
 
 
 class InspectAndFunctionalTests(unittest.TestCase):
-    def test_expanded_cap_drop_list_counts_as_drop_all(self) -> None:
-        result = verify_inspected_controls(
-            {
-                "HostConfig": {
-                    "ReadonlyRootfs": True,
-                    "NetworkMode": "none",
-                    "CapDrop": ["CAP_CHOWN", "CAP_KILL", "CAP_SETUID", "CAP_SETGID",
-                                "CAP_FOWNER", "CAP_FSETID", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT"],
-                    "CapAdd": [],
-                    "SecurityOpt": ["no-new-privileges"],
-                    "Memory": 1024,
-                    "NanoCpus": 1,
-                    "PidsLimit": 16,
-                    "PidMode": "private",
-                    "IpcMode": "private",
-                    "Privileged": False,
-                },
-                "Config": {"User": "65534:65534"},
-            }
-        )
-        self.assertTrue(result["ok"])
-        self.assertTrue(result["controls"]["cap_drop_all"])
+    def test_expanded_cap_drop_list_is_not_drop_all_proof(self) -> None:
+        from pathlib import Path
+        import importlib.util
+        helper = Path(__file__).with_name("test_wp02a_assurance.py")
+        spec = importlib.util.spec_from_file_location("test_wp02a_assurance", helper)
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+
+        result = verify_inspected_controls(module._inspect())
+        self.assertTrue(result["ok"], result.get("missing"))
+        self.assertTrue(result["controls"]["cap_drop_configured"])
+        self.assertFalse(result["controls"]["cap_drop_all"])
 
     def test_host_namespaces_fail_verification(self) -> None:
-        result = verify_inspected_controls(
-            {
-                "HostConfig": {
-                    "ReadonlyRootfs": True,
-                    "NetworkMode": "none",
-                    "CapDrop": ["ALL"],
-                    "SecurityOpt": ["no-new-privileges"],
-                    "Memory": 1024,
-                    "NanoCpus": 1,
-                    "PidsLimit": 16,
-                    "PidMode": "host",
-                    "IpcMode": "private",
-                    "Privileged": False,
-                },
-                "Config": {"User": "65534:65534"},
-            }
-        )
+        from pathlib import Path
+        import importlib.util
+        helper = Path(__file__).with_name("test_wp02a_assurance.py")
+        spec = importlib.util.spec_from_file_location("test_wp02a_assurance", helper)
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+
+        result = verify_inspected_controls(module._inspect(HostConfig={"PidMode": "host"}))
         self.assertFalse(result["ok"])
 
     def test_functional_fixtures_are_allowlisted(self) -> None:
@@ -188,13 +171,11 @@ class InspectAndFunctionalTests(unittest.TestCase):
 
     def test_timeout_and_output_classification(self) -> None:
         limits = FunctionalSandboxLimits()
-        self.assertEqual(
-            classify_functional_result("timeout", {"timed_out": True}, limits),
-            "timeout",
-        )
+        blocked = {"timed_out": True}
+        self.assertEqual(classify_functional_result("timeout", blocked, limits), "BLOCKED")
         self.assertEqual(
             classify_functional_result("output_limit", {"output_truncated": True}, limits),
-            "output_limit",
+            "BLOCKED",
         )
 
 

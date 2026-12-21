@@ -9,8 +9,12 @@ from engineering_os.infrastructure.runtime.oci.podman_capture import (
     IMAGE_INSPECT, PodmanCaptureError, podman_json,
 )
 from engineering_os.infrastructure.runtime.oci.sandbox_policy import (
+    BROKER_SOCKET_TARGET,
     DEFAULT_POLICY,
+    IMPLICIT_WRITABLE_TMPFS,
     scan_forbidden_argv,
+    validate_guest_env,
+    validate_guest_user,
     validate_tmpfs_entry,
     workspace_tmpfs_option,
 )
@@ -120,41 +124,66 @@ class PodmanRunSpec:
     remove: bool = False
     allowed_lease: Optional[str] = None
     workspace_quota: Optional[str] = None
+    allow_broker_socket: bool = False
 
     def argv(self, image: str, *, cidfile: Optional[str] = None,
              lease_name: Optional[str] = None) -> list[str]:
+        return self._build(image, command="run", cidfile=cidfile, lease_name=lease_name)
+
+    def create_argv(self, image: str, *, cidfile: Optional[str] = None) -> list[str]:
+        return self._build(image, command="create", cidfile=cidfile, lease_name=None)
+
+    def start_argv(self, container_id: str) -> list[str]:
+        if not re.fullmatch(r"[0-9a-f]{64}", container_id):
+            raise PodmanLaunchError("invalid_container_id")
+        return ["podman", "start", "-a", "-i", container_id]
+
+    def _build(self, image: str, *, command: str, cidfile: Optional[str],
+               lease_name: Optional[str]) -> list[str]:
+        if command not in {"run", "create"}:
+            raise PodmanLaunchError("invalid_launch_command")
         validate_image_operand(image)
         memory, cpus, pids = self.limits
         flags = DEFAULT_POLICY.mandatory_run_flags(memory=memory, cpus=cpus, pids=pids)
         if not (
             re.fullmatch(r"eos-[a-z0-9][A-Za-z0-9._-]{3,100}", self.name)
-            and re.fullmatch(r"[0-9]+:[0-9]+", self.user)
             and self.workdir.startswith("/")
             and self.workload
             and not self.workload[0].startswith("-")
         ):
             raise PodmanLaunchError("invalid_launch_profile")
+        validate_guest_user(self.user)
         names = {key for key, _ in self.guest_env}
         if len(names) != len(self.guest_env) or any(not _ENV_NAME.fullmatch(key) for key in names):
             raise PodmanLaunchError("conflicting_guest_environment")
-        forbidden_env = {"SSH_AUTH_SOCK", "GITHUB_TOKEN", "GH_TOKEN", "EOS_GITHUB_TOKEN"}
-        if names & forbidden_env:
-            raise PodmanLaunchError("forbidden_guest_credential_env")
-        tmpfs = self.tmpfs or ("/tmp:rw,noexec,nosuid,size=16m",)
+        validate_guest_env(self.guest_env)
+        tmpfs = list(self.tmpfs or ("/tmp:rw,noexec,nosuid,size=16m",))
         if self.workspace_quota is not None:
-            tmpfs = (workspace_tmpfs_option(self.workspace_quota), *tmpfs)
+            tmpfs = [workspace_tmpfs_option(self.workspace_quota), *tmpfs]
+        present = {value.split(":", 1)[0] for value in tmpfs}
+        for extra in IMPLICIT_WRITABLE_TMPFS:
+            path = extra.split(":", 1)[0]
+            if path not in present:
+                tmpfs.append(extra)
         for value in tmpfs:
             validate_tmpfs_entry(value)
         for mount in self.binds:
-            if not mount.readonly and not mount.target.endswith(".sock"):
+            writable_broker = (
+                self.allow_broker_socket
+                and not mount.readonly
+                and mount.target == BROKER_SOCKET_TARGET
+            )
+            if not mount.readonly and not writable_broker:
                 raise PodmanLaunchError("writable_directory_bind_forbidden")
+            if writable_broker and not mount.source.endswith(".sock"):
+                raise PodmanLaunchError("broker_socket_source_required")
             if self.workspace_quota is not None and mount.target == "/workspace" and not mount.readonly:
                 raise PodmanLaunchError("quota_workspace_bind_conflict")
         targets = [mount.target for mount in self.binds]
         targets.extend(value.split(":", 1)[0] for value in tmpfs)
         if len(set(targets)) != len(targets):
             raise PodmanLaunchError("conflicting_mount_targets")
-        tokens = ["podman", "run"]
+        tokens = ["podman", command]
         if cidfile is not None:
             tokens += ["--cidfile", cidfile]
         if lease_name is not None:
@@ -169,7 +198,7 @@ class PodmanRunSpec:
         tokens += ["--workdir", self.workdir, "--name", self.name]
         for key, value in self.guest_env:
             tokens += ["-e", f"{key}={value}"]
-        if self.remove:
+        if self.remove and command == "run":
             tokens.append("--rm")
         argv = [*tokens, image, *self.workload]
         issues = scan_forbidden_argv([*tokens, image])
@@ -186,4 +215,8 @@ class ApprovedPodmanLaunch:
     def verify(self, argv: list[str], *, cidfile: Optional[str] = None,
                lease_name: Optional[str] = None) -> None:
         if argv != self.profile.argv(self.image.image_id, cidfile=cidfile, lease_name=lease_name):
+            raise PodmanLaunchError("podman_argv_differs_from_approved_launch")
+
+    def verify_create(self, argv: list[str], *, cidfile: Optional[str] = None) -> None:
+        if argv != self.profile.create_argv(self.image.image_id, cidfile=cidfile):
             raise PodmanLaunchError("podman_argv_differs_from_approved_launch")

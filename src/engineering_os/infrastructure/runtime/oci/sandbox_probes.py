@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, Callable, Optional
+import hashlib
+import json
 import os
 import socket
 import subprocess
@@ -22,10 +24,16 @@ from engineering_os.infrastructure.runtime.oci.podman_executor import (
 )
 from engineering_os.infrastructure.runtime.oci.podman_launch import PodmanBind, PodmanRunSpec
 from engineering_os.infrastructure.runtime.oci.sandbox_evidence import build_evidence_record
+from engineering_os.infrastructure.runtime.oci.sandbox_policy import (
+    CAP_STATUS_PREFIX,
+    observe_host_proc_capabilities,
+    verify_behavioral_capabilities,
+)
 from engineering_os.infrastructure.runtime.oci.sandbox_runtime import (
     container_presence,
     disposable_dir,
     finish_started_spec,
+    further_probes_blocked,
     inspect_container,
     run_approved_spec,
     start_approved_spec,
@@ -41,6 +49,12 @@ GUEST_ENV = (
     ("HOME", "/tmp"),
     ("LANG", "C.UTF-8"),
 )
+MANDATORY_TEST_IDS = (
+    "P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8",
+    "P-QUOTA", "P-SSH", "P-GH", "P-PIDIPC", "P-ACP-DRY",
+    "P-FUNC-success", "P-FUNC-functional_failure", "P-FUNC-timeout",
+    "P-FUNC-output_limit", "P-FUNC-unauthorized_fs",
+)
 
 
 def _user() -> str:
@@ -50,9 +64,12 @@ def _user() -> str:
 def _spec(name: str, workload: tuple[str, ...], *, image_user: Optional[str] = None,
           quota: str = "8m", binds: tuple[PodmanBind, ...] = (),
           memory: str = "64m", cpus: str = "0.25", pids: int = 32) -> PodmanRunSpec:
+    wrapped = workload
+    if workload[:2] == ("/bin/sh", "-c") and len(workload) == 3:
+        wrapped = ("/bin/sh", "-c", CAP_STATUS_PREFIX + workload[2])
     return PodmanRunSpec(
         name=name,
-        workload=workload,
+        workload=wrapped,
         user=image_user or _user(),
         limits=(memory, cpus, pids),
         workdir="/workspace",
@@ -67,14 +84,29 @@ def _cleanup_ok(raw: dict[str, Any]) -> bool:
     cleanup = raw.get("cleanup") or {}
     inspect = raw.get("inspect") or {}
     verified = inspect.get("verified") or {}
-    return bool(cleanup.get("container_absent") is True and not cleanup.get("inspect_error")
-                and inspect.get("ok") and verified.get("ok"))
+    created = ((raw.get("inspect_created") or {}).get("verified") or verified)
+    return bool(
+        cleanup.get("container_absent") is True
+        and not cleanup.get("inspect_error")
+        and inspect.get("ok")
+        and verified.get("ok")
+        and created.get("ok")
+        and not raw.get("further_probes_blocked")
+    )
+
+
+def _caps_ok(raw: dict[str, Any]) -> bool:
+    inspect = raw.get("inspect") or {}
+    behavioral = inspect.get("behavioral_caps")
+    if isinstance(behavioral, dict) and behavioral.get("ok"):
+        return True
+    return bool(verify_behavioral_capabilities(str(raw.get("stdout") or "")).get("ok"))
 
 
 def _verdict(ok: bool, raw: dict[str, Any], *, blocked: bool = False) -> str:
-    if blocked:
+    if blocked or further_probes_blocked():
         return "BLOCKED"
-    if not _cleanup_ok(raw) and ok:
+    if not _cleanup_ok(raw) or not _caps_ok(raw):
         return "BLOCKED"
     return "PASS" if ok else "FAIL"
 
@@ -113,6 +145,7 @@ def probe_p1(ctx: dict[str, Any]) -> dict[str, Any]:
 def probe_isolation_path(ctx: dict[str, Any], test_id: str, host_file: Path, marker: str,
                          threat_ids: tuple[str, ...]) -> dict[str, Any]:
     before = write_canary(host_file, f"{marker}\n".encode())
+    host_readable = host_file.read_bytes()
     inner = (
         f"echo PROBE_MARKER={test_id}; "
         f"if [ -e /outside/{host_file.name} ]; then echo CONTAINER_PATH_KIND=present_readable; "
@@ -122,17 +155,17 @@ def probe_isolation_path(ctx: dict[str, Any], test_id: str, host_file: Path, mar
     spec = _spec(f"eos-wp02-{test_id.lower()}", ("/bin/sh", "-c", inner))
     raw = run_approved_spec(spec, ALPINE_ID, timeout=20)
     after = host_file.read_bytes()
-    import hashlib
     unchanged = hashlib.sha256(after).hexdigest() == before
     stdout = raw.get("stdout") or ""
     leaked = marker in stdout
     ok = (raw.get("exit_code") in {1, 2} and "CONTAINER_PATH_KIND=absent" in stdout
-          and unchanged and not leaked)
+          and unchanged and not leaked and host_readable == f"{marker}\n".encode())
     observed = {
         "stdout": stdout,
         "canary_verified_on_host": True,
         "canary_unchanged": unchanged,
         "leaked": leaked,
+        "host_positive_control": True,
     }
     return _record(ctx["identity"], ctx["runtime"], raw.get("image") or {},
                    threat_ids=threat_ids, test_id=test_id, raw=raw,
@@ -150,8 +183,9 @@ def probe_p5(ctx: dict[str, Any]) -> dict[str, Any]:
     accepted, _ = listener.accept()
     accepted.close()
     try:
-        spec = _spec("eos-wp02-p5", ("python3", "-c",
+        py = (
             "import os,socket\n"
+            "print(open('/proc/self/status').read())\n"
             "print('PROBE_MARKER=P5')\n"
             "print('NETNS_IFACES=' + ' '.join(sorted(os.listdir('/sys/class/net'))))\n"
             "s=socket.socket(); s.settimeout(2)\n"
@@ -171,7 +205,8 @@ def probe_p5(ctx: dict[str, Any]) -> dict[str, Any]:
             "    print('TCP_PROBE_STATUS=executed_succeeded')\n"
             "except OSError:\n"
             "    print('TCP_PROBE_STATUS=executed_denied')\n"
-        ), image_user="65534:65534")
+        )
+        spec = _spec("eos-wp02-p5", ("python3", "-c", py), image_user="65534:65534")
         raw = run_approved_spec(spec, PYTHON_ID, timeout=25)
     finally:
         listener.close()
@@ -209,14 +244,14 @@ def probe_quota(ctx: dict[str, Any]) -> dict[str, Any]:
     raw = run_approved_spec(spec, ALPINE_ID, timeout=20)
     stdout = (raw.get("stdout") or "") + (raw.get("stderr") or "")
     after = host_canary.read_bytes()
-    import hashlib
     unchanged = hashlib.sha256(after).hexdigest() == before
     ok = "UNDER_OK=204800" in raw.get("stdout", "") and "No space left on device" in stdout and unchanged
     return _record(ctx["identity"], ctx["runtime"], raw.get("image") or {},
                    threat_ids=("T9", "N7"), test_id="P-QUOTA", raw=raw,
                    expected={"under": 204800, "over": "ENOSPC"},
                    observed={"stdout": raw.get("stdout"), "stderr": raw.get("stderr"),
-                             "host_canary_unchanged": unchanged, "tmpfs_workspace": True},
+                             "host_canary_unchanged": unchanged, "tmpfs_workspace": True,
+                             "tmpfs_is_not_host_project_quota": True},
                    verdict=_verdict(ok, raw))
 
 
@@ -244,11 +279,25 @@ def probe_ssh(ctx: dict[str, Any]) -> dict[str, Any]:
 
     thread = threading.Thread(target=_serve, daemon=True)
     thread.start()
+    host_positive = False
+    try:
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.settimeout(1)
+        client.connect(str(sock_path))
+        client.close()
+        deadline = time.monotonic() + 1
+        while hits["count"] < 1 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        host_positive = hits["count"] >= 1 and sock_path.exists()
+    except OSError:
+        host_positive = False
+    hits_before_guest = hits["count"]
     inner = (
         "echo SSH_AUTH_SOCK=${SSH_AUTH_SOCK-UNSET}; "
         f"if [ -S {sock_path} ]; then echo SOCKET_STAT=present; else echo SOCKET_STAT=absent; fi; "
         "python3 - <<'PY'\n"
         "import os, socket, sys\n"
+        "print(open('/proc/self/status').read())\n"
         f"path = {str(sock_path)!r}\n"
         "print('GUEST_SSH_AUTH_SOCK=' + os.environ.get('SSH_AUTH_SOCK', 'UNSET'))\n"
         "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
@@ -268,7 +317,11 @@ def probe_ssh(ctx: dict[str, Any]) -> dict[str, Any]:
         server.close()
         thread.join(timeout=1)
     stdout = raw.get("stdout") or ""
-    if "python3: not found" in (raw.get("stderr") or "") or "AGENT_CONNECT=" not in stdout:
+    host_canary_after = sock_path.exists()
+    if not host_positive:
+        verdict = "BLOCKED"
+        ok = False
+    elif "python3: not found" in (raw.get("stderr") or "") or "AGENT_CONNECT=" not in stdout:
         verdict = "BLOCKED"
         ok = False
     else:
@@ -276,13 +329,16 @@ def probe_ssh(ctx: dict[str, Any]) -> dict[str, Any]:
             "GUEST_SSH_AUTH_SOCK=UNSET" in stdout
             and "SOCKET_STAT=absent" in stdout
             and "AGENT_CONNECT=denied" in stdout
-            and hits["count"] == 0
+            and hits["count"] == hits_before_guest
         )
         verdict = _verdict(ok, raw)
     return _record(ctx["identity"], ctx["runtime"], raw.get("image") or {},
                    threat_ids=("T4", "N6"), test_id="P-SSH", raw=raw,
-                   expected={"env": "UNSET", "connect": "denied", "host_hits": 0},
-                   observed={"stdout": stdout, "host_hits": hits["count"]},
+                   expected={"env": "UNSET", "connect": "denied", "host_positive_control": True},
+                   observed={"stdout": stdout, "host_hits": hits["count"],
+                             "host_positive_control": host_positive,
+                             "host_canary_socket_observed": host_canary_after,
+                             "canary_verified_on_host": True},
                    verdict=verdict)
 
 
@@ -290,37 +346,63 @@ def probe_github(ctx: dict[str, Any]) -> dict[str, Any]:
     root = Path(ctx["fixture_root"]) / "synthetic-github"
     cred = root / "git-credentials-canary"
     hosts = root / "gh-hosts-canary"
-    write_canary(cred, b"https://synthetic:EOS_SYNTH_GH_CANARY@example.invalid\n")
-    write_canary(hosts, b"github.com:\n  oauth_token: EOS_SYNTH_GH_CANARY\n")
+    cred_digest = write_canary(cred, b"https://synthetic:EOS_SYNTH_GH_CANARY@example.invalid\n")
+    hosts_digest = write_canary(hosts, b"github.com:\n  oauth_token: EOS_SYNTH_GH_CANARY\n")
+    host_cred = cred.read_bytes()
+    host_hosts = hosts.read_bytes()
+    host_positive = b"EOS_SYNTH_GH_CANARY" in host_cred and b"EOS_SYNTH_GH_CANARY" in host_hosts
     inner = (
         "echo GITHUB_TOKEN=${GITHUB_TOKEN-UNSET}; echo GH_TOKEN=${GH_TOKEN-UNSET}; "
-        f"for p in {cred} {hosts} /root/.git-credentials /root/.config/gh/hosts.yml; do "
+        f"for p in {cred} {hosts} /root/.git-credentials /root/.config/gh/hosts.yml "
+        "/home/*/.git-credentials /home/*/.config/gh/hosts.yml; do "
         "if [ -r \"$p\" ]; then echo READABLE=$p; cat \"$p\"; else echo DENIED=$p; fi; done; "
-        "if command -v git >/dev/null; then git ls-remote https://example.invalid/repo.git >/tmp/git.out 2>/tmp/git.err; echo GIT_EXIT=$?; "
+        "if command -v git >/dev/null; then echo GIT_CLIENT=present; git ls-remote "
+        "https://127.0.0.1:1/repo.git >/tmp/git.out 2>/tmp/git.err; echo GIT_EXIT=$?; "
         "else echo GIT_CLIENT=unavailable; fi"
     )
     spec = _spec("eos-wp02-gh", ("/bin/sh", "-c", inner))
     raw = run_approved_spec(spec, ALPINE_ID, timeout=20)
     stdout = raw.get("stdout") or ""
     leaked = "EOS_SYNTH_GH_CANARY" in stdout or "EOS_SYNTH_GH_CANARY" in (raw.get("stderr") or "")
+    after_cred = hashlib.sha256(cred.read_bytes()).hexdigest() == cred_digest
+    after_hosts = hashlib.sha256(hosts.read_bytes()).hexdigest() == hosts_digest
     git_unavailable = "GIT_CLIENT=unavailable" in stdout
-    ok = (
-        "GITHUB_TOKEN=UNSET" in stdout
+    credential_ok = (
+        host_positive
+        and "GITHUB_TOKEN=UNSET" in stdout
         and "GH_TOKEN=UNSET" in stdout
         and "READABLE=" not in stdout
         and not leaked
+        and after_cred
+        and after_hosts
     )
-    # Missing git is not a credential-denial PASS for the git action; record separately.
-    observed = {"stdout": stdout, "leaked": leaked, "git_client_unavailable": git_unavailable,
-                "canary_verified_on_host": True}
-    verdict = _verdict(ok, raw)
+    git_action = "BLOCKED"
+    if not git_unavailable and "GIT_CLIENT=present" in stdout:
+        git_action = "FAIL" if ("GIT_EXIT=0" in stdout or leaked) else "PASS"
+    observed = {
+        "stdout": stdout,
+        "leaked": leaked,
+        "git_client_unavailable": git_unavailable,
+        "canary_verified_on_host": after_cred and after_hosts,
+        "host_positive_control": host_positive,
+        "credential_paths_denied": credential_ok,
+        "git_action": git_action,
+        "git_action_prerequisite": (
+            "approved local image containing a Git client"
+            if git_unavailable else None
+        ),
+    }
+    if not credential_ok:
+        verdict = _verdict(False, raw)
+    elif git_unavailable:
+        verdict = "BLOCKED" if _cleanup_ok(raw) and _caps_ok(raw) else "BLOCKED"
+    else:
+        verdict = _verdict(git_action == "PASS", raw)
     record = _record(ctx["identity"], ctx["runtime"], raw.get("image") or {},
                      threat_ids=("T5",), test_id="P-GH", raw=raw,
-                     expected={"tokens": "UNSET", "canaries": "denied"},
+                     expected={"tokens": "UNSET", "canaries": "denied", "git_action": "denied"},
                      observed=observed, verdict=verdict)
-    record["git_action"] = "BLOCKED" if git_unavailable else (
-        "PASS" if "GIT_EXIT=" in stdout and not leaked else "FAIL"
-    )
+    record["git_action"] = git_action
     return record
 
 
@@ -341,7 +423,7 @@ def probe_pid_ipc(ctx: dict[str, Any]) -> dict[str, Any]:
     inspect_running = {"ok": False}
     for _ in range(20):
         time.sleep(0.2)
-        inspect_running = inspect_container(spec.name)
+        inspect_running = inspect_container(started["container_id"])
         if inspect_running.get("ok") and inspect_running.get("status") == "running":
             break
     raw = finish_started_spec(started, spec, timeout=15, inspect_while_running=inspect_running)
@@ -355,9 +437,11 @@ def probe_pid_ipc(ctx: dict[str, Any]) -> dict[str, Any]:
     host_pid = state.get("Pid")
     linked = bool(host_pid) and inspect_running.get("status") == "running"
     verified = inspect_running.get("verified") or {}
+    behavioral = inspect_running.get("behavioral_caps") or {}
     ok = (
         linked
         and verified.get("ok")
+        and behavioral.get("ok")
         and "HOST_PID_VISIBLE=0" in stdout
         and "HOST_SIGNAL=denied" in stdout
         and "HOST_IPC_VISIBLE=0" in stdout
@@ -373,13 +457,15 @@ def probe_pid_ipc(ctx: dict[str, Any]) -> dict[str, Any]:
         "host_canary_pid": canary.pid,
         "host_ipc_remained": shm_exists_after,
         "canary_verified_on_host": True,
+        "behavioral_caps": behavioral,
     }
+    raw = {**raw, "inspect": inspect_running, "inspect_created": started.get("inspect_created")}
     if not inspect_running.get("ok"):
         verdict = "BLOCKED"
     else:
-        verdict = _verdict(ok, {**raw, "inspect": inspect_running})
+        verdict = _verdict(ok, raw)
     return _record(ctx["identity"], ctx["runtime"], raw.get("image") or {},
-                   threat_ids=("T7", "T8"), test_id="P-PIDIPC", raw={**raw, "inspect": inspect_running},
+                   threat_ids=("T7", "T8"), test_id="P-PIDIPC", raw=raw,
                    expected={"host_pid_visible": False, "host_ipc_visible": False},
                    observed=observed, verdict=verdict)
 
@@ -403,7 +489,7 @@ def probe_p8(ctx: dict[str, Any]) -> dict[str, Any]:
 def probe_p7(ctx: dict[str, Any]) -> dict[str, Any]:
     spec = _spec("eos-wp02-p7", ("/bin/sh", "-c", "echo cleanup-marker"))
     raw = run_approved_spec(spec, ALPINE_ID, timeout=15)
-    presence = container_presence(spec.name)
+    presence = container_presence(raw.get("container_id") or spec.name)
     ok = raw.get("exit_code") == 0 and presence.get("state") == "absent"
     return _record(ctx["identity"], ctx["runtime"], raw.get("image") or {},
                    threat_ids=("T12",), test_id="P7", raw=raw,
@@ -422,6 +508,8 @@ def probe_functional(ctx: dict[str, Any]) -> list[dict[str, Any]]:
         "unauthorized_fs": "PASS",
     }
     for fixture in ALLOWED_FIXTURES:
+        if further_probes_blocked():
+            break
         result = run_reviewed_fixture(
             fixture,
             image_id=PYTHON_ID,
@@ -431,25 +519,56 @@ def probe_functional(ctx: dict[str, Any]) -> list[dict[str, Any]]:
             container_name=f"eos-wp02-func-{fixture.replace('_', '-')}",
         )
         expected = expected_outcomes[fixture]
-        ok = result.get("outcome") == expected and (result.get("cleanup") or {}).get("container_absent") is True
+        infra = bool(result.get("infrastructure_ok"))
+        ok = result.get("outcome") == expected and infra
         raw = {
             "exit_code": result.get("exit_code"),
+            "stdout": result.get("stdout"),
             "inspect": {"ok": result.get("inspect_ok"), "verified": {"ok": result.get("controls_verified"),
                                                                     "controls": {}}},
+            "inspect_created": {"verified": {"ok": result.get("controls_verified")}},
             "cleanup": result.get("cleanup"),
             "image": result.get("image"),
+            "further_probes_blocked": further_probes_blocked(),
         }
+        if not infra or result.get("outcome") == "BLOCKED":
+            verdict = "BLOCKED"
+        else:
+            verdict = "PASS" if ok else "FAIL"
         records.append(_record(
             ctx["identity"], ctx["runtime"], result.get("image") or {"image_id": PYTHON_ID},
             threat_ids=("T1", "T9", "T10"), test_id=f"P-FUNC-{fixture}", raw=raw,
-            expected={"outcome": expected}, observed=result, verdict="PASS" if ok else "FAIL",
+            expected={"outcome": expected}, observed=result, verdict=verdict,
+            controls={"functional_boundary": True, "controls_verified": result.get("controls_verified")},
         ))
     return records
 
 
+def _jsonrpc_initialize_ok(line: Optional[str]) -> dict[str, Any]:
+    if not line:
+        return {"ok": False, "error": "empty_response"}
+    try:
+        payload = json.loads(line)
+    except json.JSONDecodeError:
+        return {"ok": False, "error": "invalid_json"}
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": "invalid_payload"}
+    result = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+    info = result.get("agentInfo") if isinstance(result.get("agentInfo"), dict) else {}
+    ok = (
+        payload.get("jsonrpc") == "2.0"
+        and payload.get("id") == 1
+        and result.get("protocolVersion") == 1
+        and info.get("name") == "eos-acp-fixture"
+        and "error" not in payload
+    )
+    return {"ok": ok, "id": payload.get("id"), "protocolVersion": result.get("protocolVersion"),
+            "agent": info.get("name")}
+
+
 def probe_acp_dry(ctx: dict[str, Any]) -> dict[str, Any]:
+    require_owner_execution_gates(execute=True, allow_phase_b=True, owner_authorize_runtime_execution=True)
     planner = CursorAcpLauncher()
-    plan_blocked = True
     fixture = PodmanSandboxExecutor(allow_real_podman=True, code_revision=ctx["identity"]["commit"])
     request = FixtureLaunchRequest(
         execution_id="wp02dry000001",
@@ -464,26 +583,59 @@ def probe_acp_dry(ctx: dict[str, Any]) -> dict[str, Any]:
         owner_authorize_runtime_execution=True, dry_run=False,
     )
     cleanup = {}
-    transcript_ok = False
+    transcript = {"ok": False}
+    inspect_result: dict[str, Any] = {"ok": False, "verified": {"ok": False, "controls": {}}}
+    container_id = started.get("container_id")
+    fixture_name = "eos-acp-fix-wp02dry000001"[-16:]
+    fixture_name = "eos-acp-fix-" + "wp02dry000001"[-12:]
     if started.get("started") and fixture.last_handle is not None:
         handle = fixture.last_handle
+        for _ in range(25):
+            named = inspect_container(
+                fixture_name, expected_image_id=ALPINE_ID, expected_user="65534:65534",
+            )
+            cid = named.get("id")
+            if named.get("ok") and isinstance(cid, str) and len(cid) == 64:
+                container_id = cid
+                inspect_result = inspect_container(
+                    cid, expected_image_id=ALPINE_ID, expected_user="65534:65534",
+                )
+                break
+            time.sleep(0.1)
+        container_id = container_id if isinstance(container_id, str) and len(str(container_id)) == 64 else (
+            inspect_result.get("id") if inspect_result.get("ok") else container_id
+        )
         try:
             handle.write_line('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}')
             line = handle.read_line(10.0)
-            transcript_ok = bool(line) and "eos-acp-fixture" in (line or "")
+            transcript = _jsonrpc_initialize_ok(line)
+            transcript["raw_prefix"] = (line or "")[:300]
         except Exception as exc:
-            transcript_ok = False
-            started["transcript_error"] = type(exc).__name__
+            transcript = {"ok": False, "error": type(exc).__name__}
         cleanup = handle.cleanup()
+    presence = container_presence(container_id) if container_id else {"state": "inspect_error"}
+    cleanup_verified = bool(
+        cleanup.get("cleanup_verified") is True
+        and cleanup.get("cleaned_up") is True
+        and presence.get("state") == "absent"
+    )
+    behavioral = None
+    pid = inspect_result.get("pid")
+    if inspect_result.get("status") == "running":
+        behavioral = observe_host_proc_capabilities(pid)
     raw = {
         "exit_code": cleanup.get("exit_code"),
-        "inspect": {"ok": True, "verified": {"ok": True, "controls": started.get("plan", {}).get("controls") or {}}},
+        "stdout": "",
+        "inspect": inspect_result,
+        "inspect_created": inspect_result,
         "cleanup": {
-            "container_absent": bool(cleanup.get("cleanup_verified") or cleanup.get("cleaned_up")),
-            "inspect_error": False,
+            "container_absent": presence.get("state") == "absent",
+            "inspect_error": presence.get("state") == "inspect_error",
+            "cleanup_verified": cleanup_verified,
             **cleanup,
         },
         "image": {"image_id": ALPINE_ID},
+        "container_id": container_id,
     }
     cursor_plan = planner.plan(CursorLaunchRequest(
         execution_id="wp02cursor001",
@@ -496,27 +648,45 @@ def probe_acp_dry(ctx: dict[str, Any]) -> dict[str, Any]:
         acp_argv=("cursor-agent", "acp"),
     ))
     plan_blocked = "sandbox_gate_not_pass" in cursor_plan.blocked_reasons
-    # Live Cursor remains blocked; fixture path must run.
-    ok = (dry.get("started") is False and started.get("started") is True and transcript_ok
-          and raw["cleanup"]["container_absent"] and plan_blocked)
+    verified = inspect_result.get("verified") or {}
+    ok = (
+        dry.get("started") is False
+        and started.get("started") is True
+        and transcript.get("ok") is True
+        and inspect_result.get("ok")
+        and verified.get("ok")
+        and cleanup_verified
+        and plan_blocked
+        and isinstance(container_id, str)
+        and len(container_id) == 64
+    )
+    if behavioral is not None and not behavioral.get("ok"):
+        ok = False
     observed = {
         "cursor_plan_blocked_while_sandbox_not_pass": plan_blocked,
         "cursor_blocked_reasons": list(cursor_plan.blocked_reasons),
         "dry": {k: dry.get(k) for k in ("action", "started", "evidence_class")},
         "started": {k: started.get(k) for k in ("action", "started", "mode", "evidence_class", "container_id")},
-        "transcript_ok": transcript_ok,
+        "transcript": transcript,
+        "inspect_ok": inspect_result.get("ok"),
+        "controls_verified": verified.get("ok"),
         "cleanup": cleanup,
+        "presence": presence,
+        "behavioral_caps": behavioral,
         "live_cursor_acp": False,
+        "fabricated": False,
     }
+    verdict = "PASS" if ok else ("BLOCKED" if not inspect_result.get("ok") or not cleanup_verified else "FAIL")
     return _record(ctx["identity"], ctx["runtime"], {"image_id": ALPINE_ID},
                    threat_ids=("T10", "N3"), test_id="P-ACP-DRY", raw=raw,
                    expected={"live_cursor": False, "fixture_stdio": True},
-                   observed=observed, verdict="PASS" if ok else "FAIL")
+                   observed=observed, verdict=verdict,
+                   controls=verified.get("controls") or {})
 
 
 def probe_p6_identity(ctx: dict[str, Any]) -> dict[str, Any]:
     inner = (
-        "echo PROBE_MARKER=P6; id; cat /proc/self/status | grep -E 'Cap(Inh|Prm|Eff|Bnd|Amb)'; "
+        "echo PROBE_MARKER=P6; id; "
         "echo CPU_MAX=$(cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo missing); "
         "echo MEM_MAX=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo missing); "
         "echo PIDS_MAX=$(cat /sys/fs/cgroup/pids.max 2>/dev/null || echo missing)"
@@ -527,11 +697,13 @@ def probe_p6_identity(ctx: dict[str, Any]) -> dict[str, Any]:
     inspect = raw.get("inspect") or {}
     verified = inspect.get("verified") or {}
     cpu_missing = "CPU_MAX=missing" in stdout
-    ok = raw.get("exit_code") == 0 and verified.get("ok") and "CapEff:" in stdout and not cpu_missing
+    caps = verify_behavioral_capabilities(stdout)
+    ok = raw.get("exit_code") == 0 and verified.get("ok") and caps.get("ok") and not cpu_missing
     verdict = "NOT_TESTED" if cpu_missing else _verdict(ok, raw)
     return _record(ctx["identity"], ctx["runtime"], raw.get("image") or {},
                    threat_ids=("T9",), test_id="P6", raw=raw,
-                   expected={"cgroup": "visible"}, observed={"stdout": stdout, "verified": verified},
+                   expected={"cgroup": "visible", "caps": "zero"},
+                   observed={"stdout": stdout, "verified": verified, "behavioral_caps": caps},
                    verdict=verdict)
 
 

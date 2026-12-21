@@ -452,6 +452,7 @@ def _probe_run_spec(
             PodmanBind(transport, "/probe/transport.py"),
         ),
         guest_env=tuple(cursor_proxy_env().items()),
+        allow_broker_socket=True,
     )
 
 
