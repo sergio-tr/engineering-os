@@ -60,7 +60,7 @@ def _kill_group(proc):
     return proc.wait(timeout=5)
 
 
-def _capture(proc, log, deadline, limit):
+def _capture(proc, log, deadline, limit, observer=None):
     written = 0
     reason = 'NORMAL_EXIT'
     with selectors.DefaultSelector() as selector:
@@ -78,6 +78,10 @@ def _capture(proc, log, deadline, limit):
                     continue
                 if not chunk:
                     selector.unregister(key.fileobj)
+                    if observer is not None:
+                        reason = observer.finish() or 'NORMAL_EXIT'
+                        if reason != 'NORMAL_EXIT':
+                            break
                     continue
                 keep = chunk[:limit - written]
                 log.write(keep)
@@ -85,6 +89,10 @@ def _capture(proc, log, deadline, limit):
                 if len(chunk) > len(keep):
                     reason = 'OUTPUT_LIMIT'
                     break
+                if observer is not None:
+                    reason = observer.feed(keep) or 'NORMAL_EXIT'
+                    if reason != 'NORMAL_EXIT':
+                        break
             if reason != 'NORMAL_EXIT':
                 break
     if reason == 'NORMAL_EXIT':
@@ -98,7 +106,7 @@ def _capture(proc, log, deadline, limit):
 
 
 def run_reviewed_plan(plan: dict, log_path: Path, *, authorized: bool,
-                      timeout_seconds: int, max_output_bytes: int) -> dict:
+                      timeout_seconds: int, max_output_bytes: int, observer=None) -> dict:
     """Execute a trusted plan with bounded capture and explicit environment.
 
     Callers must inspect both exit_code and stop_reason. A process that exits
@@ -108,6 +116,9 @@ def run_reviewed_plan(plan: dict, log_path: Path, *, authorized: bool,
     """
     if authorized is not True:
         raise PermissionError('Owner authorization required')
+    if observer is not None and not all(callable(getattr(observer, name, None))
+                                        for name in ('feed', 'finish')):
+        raise ValueError('Invalid trusted output observer')
     argv, cwd, env = _validate(plan, log_path, timeout_seconds, max_output_bytes)
     # Never overwrite existing evidence, including dangling symlinks.
     fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -118,7 +129,7 @@ def run_reviewed_plan(plan: dict, log_path: Path, *, authorized: bool,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, start_new_session=True)
         try:
-            result = _capture(proc, log, deadline, max_output_bytes)
+            result = _capture(proc, log, deadline, max_output_bytes, observer)
             log.flush()
             return result
         except BaseException:
