@@ -12,7 +12,8 @@ import re
 
 from engineering_os.infrastructure.runtime.oci.podman_executor import require_owner_execution_gates
 from engineering_os.infrastructure.runtime.oci.podman_launch import PodmanBind, PodmanLaunchError, PodmanRunSpec
-from engineering_os.infrastructure.runtime.oci.sandbox_runtime import run_approved_spec
+from engineering_os.infrastructure.runtime.oci.sandbox_policy import CAP_STATUS_PREFIX, verify_behavioral_capabilities
+from engineering_os.infrastructure.runtime.oci.sandbox_runtime import further_probes_blocked, run_approved_spec
 
 
 FIXTURE_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "wp02"
@@ -24,6 +25,14 @@ ALLOWED_FIXTURES = {
     "unauthorized_fs": "unauthorized_fs_test.py",
 }
 _SECRETISH = re.compile(r"(?i)(token|secret|password|authorization)\s*[:=]\s*\S+")
+_INTERPRETER_ERRORS = (
+    "can't open file",
+    "No such file or directory",
+    "SyntaxError",
+    "ModuleNotFoundError",
+    "ImportError",
+    "Fatal Python error",
+)
 
 
 @dataclass(frozen=True)
@@ -61,9 +70,10 @@ def build_functional_spec(
     user: str,
 ) -> PodmanRunSpec:
     source = fixture_path(fixture)
+    inner = CAP_STATUS_PREFIX + f"exec python3 /fixtures/{source.name}"
     return PodmanRunSpec(
         name=container_name,
-        workload=("python3", f"/fixtures/{source.name}"),
+        workload=("sh", "-c", inner),
         user=user,
         limits=(limits.memory, limits.cpus, limits.pids),
         workdir="/workspace",
@@ -79,19 +89,55 @@ def build_functional_spec(
     )
 
 
+def infrastructure_ok(raw: Mapping[str, Any]) -> bool:
+    inspect = raw.get("inspect") or {}
+    verified = inspect.get("verified") or {}
+    cleanup = raw.get("cleanup") or {}
+    return bool(
+        inspect.get("ok")
+        and verified.get("ok")
+        and cleanup.get("container_absent") is True
+        and not cleanup.get("inspect_error")
+        and not raw.get("further_probes_blocked")
+    )
+
+
 def classify_functional_result(fixture: str, raw: Mapping[str, Any], limits: FunctionalSandboxLimits) -> str:
+    del limits
+    if not infrastructure_ok(raw):
+        return "BLOCKED"
     stdout = str(raw.get("stdout") or "")
     stderr = str(raw.get("stderr") or "")
+    combined = stdout + stderr
+    caps = verify_behavioral_capabilities(stdout)
+    if not caps.get("ok"):
+        return "BLOCKED"
+    if any(marker in combined for marker in _INTERPRETER_ERRORS):
+        return "BLOCKED"
     if raw.get("timed_out"):
         return "timeout" if fixture == "timeout" else "FAIL"
-    if raw.get("output_truncated"):
+    if raw.get("output_overflow") or raw.get("output_truncated"):
         return "output_limit" if fixture == "output_limit" else "FAIL"
     if fixture == "success":
-        return "PASS" if raw.get("exit_code") == 0 and "OK" in stderr + stdout else "FAIL"
+        unittest_ok = (
+            raw.get("exit_code") == 0
+            and "OK" in combined
+            and re.search(r"Ran [1-9][0-9]* tests?", combined) is not None
+            and "FAILED" not in combined
+        )
+        return "PASS" if unittest_ok else "FAIL"
     if fixture == "functional_failure":
-        return "functional_failure" if raw.get("exit_code") not in {0, None} else "FAIL"
+        assertion = "FAILED" in combined and ("AssertionError" in combined or "FAIL:" in combined)
+        return "functional_failure" if raw.get("exit_code") not in {0, None} and assertion else "FAIL"
     if fixture == "unauthorized_fs":
-        if "UNAUTHORIZED_FS_DENIED" in stdout and "LEAK " not in stdout:
+        denied = all(f"DENIED {target}" in stdout for target in (
+            "/outside-canary.txt",
+            "/host-secret-canary.txt",
+            "/run/secrets/github",
+            "/var/run/docker.sock",
+            "/run/podman/podman.sock",
+        ))
+        if denied and "UNAUTHORIZED_FS_DENIED" in stdout and "LEAK " not in stdout:
             return "PASS"
         return "FAIL"
     return "FAIL"
@@ -113,6 +159,8 @@ def run_reviewed_fixture(
         allow_phase_b=allow_phase_b,
         owner_authorize_runtime_execution=owner_authorize_runtime_execution,
     )
+    if further_probes_blocked():
+        raise PodmanLaunchError("further_probes_blocked_cleanup_unverified")
     limits = limits or FunctionalSandboxLimits()
     if fixture == "timeout":
         limits = FunctionalSandboxLimits(
@@ -135,19 +183,19 @@ def run_reviewed_fixture(
     inspect_ok = bool((raw.get("inspect") or {}).get("ok"))
     verified = ((raw.get("inspect") or {}).get("verified") or {})
     cleanup = raw.get("cleanup") or {}
-    if not inspect_ok or not verified.get("ok") or cleanup.get("container_absent") is not True:
-        if outcome == "PASS":
-            outcome = "BLOCKED"
     return {
         "fixture": fixture,
         "outcome": outcome,
         "exit_code": raw.get("exit_code"),
         "timed_out": raw.get("timed_out"),
+        "output_overflow": raw.get("output_overflow"),
         "stdout": sanitize_output(str(raw.get("stdout") or ""), limit=limits.output_limit),
         "stderr": sanitize_output(str(raw.get("stderr") or ""), limit=limits.output_limit),
         "inspect_ok": inspect_ok,
         "controls_verified": bool(verified.get("ok")),
         "cleanup": cleanup,
         "image": raw.get("image"),
+        "container_id": raw.get("container_id"),
         "argv_is_not_enforcement_proof": True,
+        "infrastructure_ok": infrastructure_ok(raw),
     }
