@@ -202,6 +202,8 @@ def build_command(
     launcher: list[str] = [
         "podman",
         "run",
+        "--env-host=false",
+        "--http-proxy=false",
         "--pull=never",
         "--read-only",
         "--network",
@@ -213,7 +215,11 @@ def build_command(
         "ALL",
         "--security-opt",
         "no-new-privileges",
+        "--pid=private",
+        "--ipc=private",
         "--memory",
+        memory,
+        "--memory-swap",
         memory,
         "--cpus",
         cpus,
@@ -465,6 +471,8 @@ def plan_tests(
             cmd = [
                 "podman",
                 "run",
+                "--env-host=false",
+                "--http-proxy=false",
                 "--pull=never",
                 "--read-only",
                 "--network",
@@ -476,7 +484,11 @@ def plan_tests(
                 "ALL",
                 "--security-opt",
                 "no-new-privileges",
+                "--pid=private",
+                "--ipc=private",
                 "--memory",
+                memory,
+                "--memory-swap",
                 memory,
                 "--cpus",
                 cpus,
@@ -1799,7 +1811,7 @@ def execute_single(
         raw["cleanup_presence_error"] = False
     elif after.get("state") == "inspect_error":
         raw["cleanup_observed"] = False
-        raw["cleanup_source"] = "inspect_error_assumed_absent"
+        raw["cleanup_source"] = "inspect_error_not_absence"
         raw["cleanup_presence_error"] = True
     else:
         raw["cleanup_observed"] = False
@@ -2601,6 +2613,8 @@ def main() -> int:
                 [
                     "podman",
                     "run",
+                    "--env-host=false",
+                    "--http-proxy=false",
                     "--pull=never",
                     "--read-only",
                     "--network",
@@ -2612,7 +2626,11 @@ def main() -> int:
                     "ALL",
                     "--security-opt",
                     "no-new-privileges",
+                    "--pid=private",
+                    "--ipc=private",
                     "--memory",
+                    "128m",
+                    "--memory-swap",
                     "128m",
                     "--cpus",
                     "0.50",

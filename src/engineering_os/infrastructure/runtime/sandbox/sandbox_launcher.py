@@ -12,7 +12,11 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from engineering_os.domain.models import new_id, utc_now
 from engineering_os.infrastructure.evidence import ERROR, SYNTHETIC, UNAVAILABLE
-from engineering_os.infrastructure.runtime.oci.podman_launch import PodmanLaunchError, validate_image_operand
+from engineering_os.infrastructure.runtime.oci.podman_launch import (
+    PodmanLaunchError,
+    PodmanRunSpec,
+    validate_image_operand,
+)
 from engineering_os.infrastructure.security.authorization.runtime_authorization import (
     AuthorizationError,
     RuntimeAuthorization,
@@ -96,42 +100,27 @@ class SandboxLauncher(ABC):
 def build_podman_argv(spec: SandboxExecutionSpec) -> List[str]:
     """Fixed-policy rootless Podman argv. Never interpolates untrusted shell."""
     validate_image_operand(spec.image_ref)
-    argv = [
-        "podman",
-        "run",
-        "--rm",
-        "--rootless",
-        "--read-only",
-        "--network",
-        spec.network_mode,
-        "--user",
-        "65534:65534",
-        "--cap-drop",
-        "ALL",
-        "--security-opt",
-        "no-new-privileges",
-        "--memory",
-        spec.memory_limit,
-        "--cpus",
-        spec.cpu_limit,
-        "--pids-limit",
-        str(spec.pids_limit),
-        "--userns",
-        "keep-id",
-        "--name",
-        f"eos-acp-{spec.execution_id[-12:]}",
-    ]
-    for mount in spec.allowed_mounts:
-        # Convert "path:rw" to --mount type=bind
-        path, _, mode = mount.partition(":")
-        rw = mode == "rw"
-        argv.extend(
-            [
-                "--mount",
-                f"type=bind,src={path},dst=/workspace,{'rw' if rw else 'ro'}",
-            ]
-        )
-    argv.extend(["--workdir", "/workspace", spec.image_ref, *spec.acp_command])
+    if spec.network_mode != "none":
+        raise PodmanLaunchError("unapproved_network_access")
+    run_spec = PodmanRunSpec(
+        name=f"eos-acp-{spec.execution_id[-12:]}",
+        workload=tuple(spec.acp_command),
+        user="65534:65534",
+        limits=(spec.memory_limit, spec.cpu_limit, spec.pids_limit),
+        workdir="/workspace",
+        tmpfs=("/tmp:rw,noexec,nosuid,size=64m",),
+        guest_env=(
+            ("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+            ("HOME", "/tmp"),
+            ("LANG", "C.UTF-8"),
+        ),
+        workspace_quota="64m",
+        remove=True,
+    )
+    argv = run_spec.argv(spec.image_ref)
+    issues = scan_argv_for_bypass(argv)
+    if issues:
+        raise PodmanLaunchError("argv_bypass")
     return argv
 
 

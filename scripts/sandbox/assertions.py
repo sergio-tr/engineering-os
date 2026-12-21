@@ -518,11 +518,28 @@ def scan_argv_safety(cmd: list[str], *, workspace: Path) -> dict[str, Any]:
     def has(*tokens: str) -> bool:
         return all(t in launcher_opts for t in tokens)
 
+    required_flags = (
+        ("--env-host=false", "env_host_false"),
+        ("--pid=private", "pid_private"),
+        ("--ipc=private", "ipc_private"),
+    )
+    for token, _name in required_flags:
+        if token not in launcher_opts:
+            return {
+                "argv_passed_safety_scan": False,
+                "reject_reason": f"missing mandatory launcher flag: {token}",
+                "launcher_argv_controls": {},
+                "evidence_layer": "executed_argv",
+            }
+
     launcher_argv_controls = {
         "read_only_root": "--read-only" in launcher_opts,
         "network_none": has("--network", "none"),
         "cap_drop_all": has("--cap-drop", "ALL"),
         "no_new_privileges": has("--security-opt", "no-new-privileges"),
+        "env_host_false": "--env-host=false" in launcher_opts,
+        "pid_private": "--pid=private" in launcher_opts,
+        "ipc_private": "--ipc=private" in launcher_opts,
         "pull_never": "--pull=never" in launcher_opts or any(
             a.startswith("--pull=") and a.endswith("never") for a in launcher_opts
         ),
@@ -1577,6 +1594,7 @@ def self_check() -> None:
         safe_cmd = [
             "podman",
             "run",
+            "--env-host=false",
             "--pull=never",
             "--read-only",
             "--network",
@@ -1588,6 +1606,8 @@ def self_check() -> None:
             "ALL",
             "--security-opt",
             "no-new-privileges",
+            "--pid=private",
+            "--ipc=private",
             "--memory",
             "64m",
             "--cpus",
