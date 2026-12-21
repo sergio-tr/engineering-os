@@ -742,6 +742,9 @@ def probe_acp_dry(ctx: dict[str, Any]) -> dict[str, Any]:
         image_digest=None,
     )
     dry = fixture.start(request, execute=False, dry_run=True)
+    planned = fixture.plan(request)
+    fixture_spec = planned.run_spec
+    expected_profile = expected_from_spec(fixture_spec, ALPINE_ID) if fixture_spec is not None else {}
     started = fixture.start(
         request, execute=True, allow_phase_b=True,
         owner_authorize_runtime_execution=True, dry_run=False,
@@ -756,17 +759,11 @@ def probe_acp_dry(ctx: dict[str, Any]) -> dict[str, Any]:
     if started.get("started") and fixture.last_handle is not None:
         handle = fixture.last_handle
         for _ in range(25):
-            named = inspect_container(
-                fixture_name, expected_image_id=ALPINE_ID, expected_user="65534:65534",
-                expected_cpus="0.50", expected_memory="256m", expected_pids=128,
-            )
+            named = inspect_container(fixture_name, **expected_profile)
             cid = named.get("id")
             if named.get("ok") and isinstance(cid, str) and len(cid) == 64:
                 container_id = cid
-                inspect_result = inspect_container(
-                    cid, expected_image_id=ALPINE_ID, expected_user="65534:65534",
-                    expected_cpus="0.50", expected_memory="256m", expected_pids=128,
-                )
+                inspect_result = inspect_container(cid, **expected_profile)
                 if inspect_result.get("status") == "running":
                     break
             time.sleep(0.1)
