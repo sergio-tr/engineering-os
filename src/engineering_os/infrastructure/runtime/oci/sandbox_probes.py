@@ -585,6 +585,7 @@ def probe_acp_dry(ctx: dict[str, Any]) -> dict[str, Any]:
     cleanup = {}
     transcript = {"ok": False}
     inspect_result: dict[str, Any] = {"ok": False, "verified": {"ok": False, "controls": {}}}
+    behavioral = None
     container_id = started.get("container_id")
     fixture_name = "eos-acp-fix-wp02dry000001"[-16:]
     fixture_name = "eos-acp-fix-" + "wp02dry000001"[-12:]
@@ -600,8 +601,11 @@ def probe_acp_dry(ctx: dict[str, Any]) -> dict[str, Any]:
                 inspect_result = inspect_container(
                     cid, expected_image_id=ALPINE_ID, expected_user="65534:65534",
                 )
-                break
+                if inspect_result.get("status") == "running":
+                    break
             time.sleep(0.1)
+        if inspect_result.get("status") == "running":
+            behavioral = observe_host_proc_capabilities(inspect_result.get("pid"))
         container_id = container_id if isinstance(container_id, str) and len(str(container_id)) == 64 else (
             inspect_result.get("id") if inspect_result.get("ok") else container_id
         )
@@ -619,10 +623,6 @@ def probe_acp_dry(ctx: dict[str, Any]) -> dict[str, Any]:
         and cleanup.get("cleaned_up") is True
         and presence.get("state") == "absent"
     )
-    behavioral = None
-    pid = inspect_result.get("pid")
-    if inspect_result.get("status") == "running":
-        behavioral = observe_host_proc_capabilities(pid)
     raw = {
         "exit_code": cleanup.get("exit_code"),
         "stdout": "",
@@ -660,7 +660,7 @@ def probe_acp_dry(ctx: dict[str, Any]) -> dict[str, Any]:
         and isinstance(container_id, str)
         and len(container_id) == 64
     )
-    if behavioral is not None and not behavioral.get("ok"):
+    if not isinstance(behavioral, dict) or not behavioral.get("ok"):
         ok = False
     observed = {
         "cursor_plan_blocked_while_sandbox_not_pass": plan_blocked,
