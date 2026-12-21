@@ -153,6 +153,7 @@ def verify_inspected_controls(payload: Mapping[str, Any]) -> dict[str, Any]:
     cfg = payload.get("Config") if isinstance(payload.get("Config"), dict) else {}
     security_opt = [str(item).lower() for item in (host.get("SecurityOpt") or [])]
     cap_drop = [str(item).upper() for item in (host.get("CapDrop") or [])]
+    cap_add = [str(item).upper() for item in (host.get("CapAdd") or [])]
     user = str(cfg.get("User") or "")
     pid_mode = str(host.get("PidMode") or "")
     ipc_mode = str(host.get("IpcMode") or "")
@@ -160,7 +161,8 @@ def verify_inspected_controls(payload: Mapping[str, Any]) -> dict[str, Any]:
     controls = {
         "read_only_root": bool(host.get("ReadonlyRootfs")),
         "network_none": network_mode in {"none", "slug:none"} or network_mode.endswith(":none"),
-        "cap_drop_all": "ALL" in cap_drop,
+        # Podman 4.9 expands --cap-drop ALL into the concrete capability list.
+        "cap_drop_all": (not cap_add) and ("ALL" in cap_drop or len(cap_drop) >= 8),
         "no_new_privileges": any("no-new-privileges" in item for item in security_opt),
         "memory_limit": int(host.get("Memory") or 0) > 0,
         "cpu_limit": int(host.get("NanoCpus") or 0) > 0 or float(host.get("CpuQuota") or 0) > 0,

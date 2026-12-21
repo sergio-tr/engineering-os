@@ -123,6 +123,29 @@ class EvidenceSchemaTests(unittest.TestCase):
 
 
 class InspectAndFunctionalTests(unittest.TestCase):
+    def test_expanded_cap_drop_list_counts_as_drop_all(self) -> None:
+        result = verify_inspected_controls(
+            {
+                "HostConfig": {
+                    "ReadonlyRootfs": True,
+                    "NetworkMode": "none",
+                    "CapDrop": ["CAP_CHOWN", "CAP_KILL", "CAP_SETUID", "CAP_SETGID",
+                                "CAP_FOWNER", "CAP_FSETID", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT"],
+                    "CapAdd": [],
+                    "SecurityOpt": ["no-new-privileges"],
+                    "Memory": 1024,
+                    "NanoCpus": 1,
+                    "PidsLimit": 16,
+                    "PidMode": "private",
+                    "IpcMode": "private",
+                    "Privileged": False,
+                },
+                "Config": {"User": "65534:65534"},
+            }
+        )
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["controls"]["cap_drop_all"])
+
     def test_host_namespaces_fail_verification(self) -> None:
         result = verify_inspected_controls(
             {
@@ -160,6 +183,8 @@ class InspectAndFunctionalTests(unittest.TestCase):
         argv = spec.argv(IMAGE_ID)
         self.assertIn("--pull=never", argv)
         self.assertTrue(any("dst=/fixtures/success_test.py" in token for token in argv))
+        p8 = _spec(workload=("/bin/sh", "-c", "test ! -S /var/run/docker.sock"))
+        self.assertIn("docker.sock", " ".join(p8.argv(IMAGE_ID)))
 
     def test_timeout_and_output_classification(self) -> None:
         limits = FunctionalSandboxLimits()

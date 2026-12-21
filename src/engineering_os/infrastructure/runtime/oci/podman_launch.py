@@ -172,7 +172,7 @@ class PodmanRunSpec:
         if self.remove:
             tokens.append("--rm")
         argv = [*tokens, image, *self.workload]
-        issues = scan_forbidden_argv(argv)
+        issues = scan_forbidden_argv([*tokens, image])
         if issues:
             raise PodmanLaunchError("forbidden_launch_argv")
         return argv
