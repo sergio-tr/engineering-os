@@ -33,26 +33,53 @@ CANARY = "SyntheticBrokerCanary873"
 
 class BrokerBudgetTests(unittest.TestCase):
     def test_exact_observation_and_byte_budgets_and_monotonic_overflow(self):
-        measured = TrustedEgressBroker()
         with patch("engineering_os.infrastructure.network.broker.egress_broker.utc_now", return_value="fixture"):
-            measured.evaluate_destination("evil.example")
-            one = measured.evidence_status()["evidence_bytes"]
-            for budget, admitted, error in (
-                (BrokerEvidenceBudget(observations=2), 2, "broker_evidence_count_limit"),
-                (BrokerEvidenceBudget(bytes=one), 1, "broker_evidence_byte_limit"),
-                (BrokerEvidenceBudget(bytes=one - 1), 0, "broker_evidence_byte_limit"),
-            ):
-                with self.subTest(budget=budget):
-                    broker = TrustedEgressBroker(evidence_budget=budget)
-                    for _ in range(admitted):
-                        broker.evaluate_destination("evil.example")
-                    self.assertFalse(broker.evidence_status()["evidence_overflow"])
-                    for _ in range(10):
-                        self.assertFalse(broker.evaluate_destination("api.cursor.com").allowed)
-                    state = broker.evidence_status()
-                    self.assertEqual(state["observations_count"], admitted)
-                    self.assertEqual(state["overflow_reason"], error)
-                    self.assertLessEqual(state["evidence_bytes"], budget.bytes)
+            budget = BrokerEvidenceBudget(observations=2)
+            broker = TrustedEgressBroker(evidence_budget=budget)
+            for _ in range(2):
+                self.assertFalse(broker.evaluate_destination("evil.example").allowed)
+            before = broker.evidence_status()
+            self.assertEqual(before["observations_count"], 2)
+            self.assertFalse(before["evidence_overflow"])
+            for _ in range(10):
+                self.assertFalse(broker.evaluate_destination("api.cursor.com").allowed)
+            state = broker.evidence_status()
+            self.assertTrue(state["evidence_overflow"])
+            self.assertEqual(state["observations_count"], 2)
+            self.assertEqual(state["overflow_reason"], "broker_evidence_count_limit")
+            self.assertEqual(state["evidence_bytes"], before["evidence_bytes"])
+            self.assertLessEqual(state["evidence_bytes"], budget.bytes)
+
+    def test_exact_byte_boundaries_for_allowed_and_denied_observations(self):
+        # Allocation charges depend on the actual observation, including its
+        # host and reason. Measure the same row that will cross the boundary.
+        with patch("engineering_os.infrastructure.network.broker.egress_broker.utc_now", return_value="fixture"):
+            for host, expected_allowed in (("evil.example", False), ("api.cursor.com", True)):
+                measured = TrustedEgressBroker()
+                self.assertEqual(measured.evaluate_destination(host).allowed, expected_allowed)
+                one = measured.evidence_status()["evidence_bytes"]
+                self.assertGreater(one, 0)
+                for admitted in (0, 1):
+                    budget = BrokerEvidenceBudget(bytes=one if admitted else one - 1)
+                    with self.subTest(host=host, admitted=admitted):
+                        broker = TrustedEgressBroker(evidence_budget=budget)
+                        if admitted:
+                            self.assertEqual(broker.evaluate_destination(host).allowed, expected_allowed)
+                        before = broker.evidence_status()
+                        self.assertFalse(before["evidence_overflow"])
+                        self.assertEqual(before["observations_count"], admitted)
+                        self.assertEqual(before["evidence_bytes"], one * admitted)
+                        self.assertFalse(broker.evaluate_destination(host).allowed)
+                        terminal = broker.evidence_status()
+                        self.assertTrue(terminal["evidence_overflow"])
+                        self.assertEqual(terminal["overflow_reason"], "broker_evidence_byte_limit")
+                        self.assertEqual(terminal["observations_count"], admitted)
+                        self.assertEqual(terminal["evidence_bytes"], before["evidence_bytes"])
+                        for _ in range(10):
+                            self.assertFalse(broker.evaluate_destination("api.cursor.com").allowed)
+                        state = broker.evidence_status()
+                        self.assertEqual(state, terminal)
+                        self.assertLessEqual(state["evidence_bytes"], budget.bytes)
 
     def test_concurrent_small_events_have_one_terminal_budget(self):
         broker = TrustedEgressBroker(evidence_budget=BrokerEvidenceBudget(tunnel_events=8))
