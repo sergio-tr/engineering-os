@@ -8,6 +8,12 @@ import re
 from engineering_os.infrastructure.runtime.oci.podman_capture import (
     IMAGE_INSPECT, PodmanCaptureError, podman_json,
 )
+from engineering_os.infrastructure.runtime.oci.sandbox_policy import (
+    DEFAULT_POLICY,
+    scan_forbidden_argv,
+    validate_tmpfs_entry,
+    workspace_tmpfs_option,
+)
 
 
 class PodmanLaunchError(ValueError):
@@ -113,18 +119,13 @@ class PodmanRunSpec:
     guest_env: tuple[tuple[str, str], ...] = ()
     remove: bool = False
     allowed_lease: Optional[str] = None
+    workspace_quota: Optional[str] = None
 
     def argv(self, image: str, *, cidfile: Optional[str] = None,
              lease_name: Optional[str] = None) -> list[str]:
         validate_image_operand(image)
         memory, cpus, pids = self.limits
-        if not (
-            re.fullmatch(r"[1-9][0-9]*[kKmMgG]?", memory)
-            and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", cpus)
-            and float(cpus) > 0
-            and type(pids) is int and pids > 0
-        ):
-            raise PodmanLaunchError("invalid_launch_resource_limits")
+        flags = DEFAULT_POLICY.mandatory_run_flags(memory=memory, cpus=cpus, pids=pids)
         if not (
             re.fullmatch(r"eos-[a-z0-9][A-Za-z0-9._-]{3,100}", self.name)
             and re.fullmatch(r"[0-9]+:[0-9]+", self.user)
@@ -136,8 +137,21 @@ class PodmanRunSpec:
         names = {key for key, _ in self.guest_env}
         if len(names) != len(self.guest_env) or any(not _ENV_NAME.fullmatch(key) for key in names):
             raise PodmanLaunchError("conflicting_guest_environment")
+        forbidden_env = {"SSH_AUTH_SOCK", "GITHUB_TOKEN", "GH_TOKEN", "EOS_GITHUB_TOKEN"}
+        if names & forbidden_env:
+            raise PodmanLaunchError("forbidden_guest_credential_env")
+        tmpfs = self.tmpfs or ("/tmp:rw,noexec,nosuid,size=16m",)
+        if self.workspace_quota is not None:
+            tmpfs = (workspace_tmpfs_option(self.workspace_quota), *tmpfs)
+        for value in tmpfs:
+            validate_tmpfs_entry(value)
+        for mount in self.binds:
+            if not mount.readonly and not mount.target.endswith(".sock"):
+                raise PodmanLaunchError("writable_directory_bind_forbidden")
+            if self.workspace_quota is not None and mount.target == "/workspace" and not mount.readonly:
+                raise PodmanLaunchError("quota_workspace_bind_conflict")
         targets = [mount.target for mount in self.binds]
-        targets.extend(value.split(":", 1)[0] for value in self.tmpfs)
+        targets.extend(value.split(":", 1)[0] for value in tmpfs)
         if len(set(targets)) != len(targets):
             raise PodmanLaunchError("conflicting_mount_targets")
         tokens = ["podman", "run"]
@@ -147,14 +161,8 @@ class PodmanRunSpec:
             if cidfile is None or lease_name != self.allowed_lease or lease_name in names:
                 raise PodmanLaunchError("conflicting_guest_credential")
             tokens += ["--env", lease_name]
-        tokens += [
-            "--env-host=false", "--http-proxy=false", "-i", "--pull=never",
-            "--log-driver=none", "--read-only", "--network", "none",
-            "--userns=keep-id", "--user", self.user, "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges", "--memory", memory,
-            "--cpus", cpus, "--pids-limit", str(pids),
-        ]
-        for value in self.tmpfs:
+        tokens += list(flags[:9]) + ["--user", self.user] + list(flags[9:])
+        for value in tmpfs:
             tokens += ["--tmpfs", value]
         for mount in self.binds:
             tokens += ["--mount", mount.option()]
@@ -163,7 +171,11 @@ class PodmanRunSpec:
             tokens += ["-e", f"{key}={value}"]
         if self.remove:
             tokens.append("--rm")
-        return [*tokens, image, *self.workload]
+        argv = [*tokens, image, *self.workload]
+        issues = scan_forbidden_argv([*tokens, image])
+        if issues:
+            raise PodmanLaunchError("forbidden_launch_argv")
+        return argv
 
 
 @dataclass(frozen=True)
