@@ -214,6 +214,7 @@ class FunctionalClassificationTests(unittest.TestCase):
                 "CapEff:\t0000000000000000\nCapBnd:\t0000000000000000\n"
                 "CapPrm:\t0000000000000000\nCapInh:\t0000000000000000\n"
                 "CapAmb:\t0000000000000000\nNoNewPrivs:\t1\n"
+                "Uid:\t65534\t65534\t65534\t65534\n"
             ),
             "stderr": "",
             "exit_code": 0,

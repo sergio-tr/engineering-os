@@ -125,6 +125,7 @@ class PodmanRunSpec:
     allowed_lease: Optional[str] = None
     workspace_quota: Optional[str] = None
     allow_broker_socket: bool = False
+    entrypoint: Optional[str] = None
 
     def argv(self, image: str, *, cidfile: Optional[str] = None,
              lease_name: Optional[str] = None) -> list[str]:
@@ -145,11 +146,13 @@ class PodmanRunSpec:
         validate_image_operand(image)
         memory, cpus, pids = self.limits
         flags = DEFAULT_POLICY.mandatory_run_flags(memory=memory, cpus=cpus, pids=pids)
+        first = self.workload[0] if self.workload else ""
+        allowed_first = first == "-c" and self.entrypoint == "/bin/sh"
         if not (
             re.fullmatch(r"eos-[a-z0-9][A-Za-z0-9._-]{3,100}", self.name)
             and self.workdir.startswith("/")
             and self.workload
-            and not self.workload[0].startswith("-")
+            and (allowed_first or not first.startswith("-"))
         ):
             raise PodmanLaunchError("invalid_launch_profile")
         validate_guest_user(self.user)
@@ -183,6 +186,13 @@ class PodmanRunSpec:
         targets.extend(value.split(":", 1)[0] for value in tmpfs)
         if len(set(targets)) != len(targets):
             raise PodmanLaunchError("conflicting_mount_targets")
+        if self.entrypoint is not None:
+            if (
+                not isinstance(self.entrypoint, str)
+                or not self.entrypoint.startswith("/")
+                or any(char in self.entrypoint for char in " \t\r\n\x00")
+            ):
+                raise PodmanLaunchError("invalid_entrypoint")
         tokens = ["podman", command]
         if cidfile is not None:
             tokens += ["--cidfile", cidfile]
@@ -196,6 +206,8 @@ class PodmanRunSpec:
         for mount in self.binds:
             tokens += ["--mount", mount.option()]
         tokens += ["--workdir", self.workdir, "--name", self.name]
+        if self.entrypoint is not None:
+            tokens += ["--entrypoint", self.entrypoint]
         for key, value in self.guest_env:
             tokens += ["-e", f"{key}={value}"]
         if self.remove and command == "run":

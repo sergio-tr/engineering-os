@@ -7,6 +7,7 @@ from typing import Any, Callable, Optional
 import hashlib
 import json
 import os
+import re
 import socket
 import subprocess
 import threading
@@ -26,6 +27,8 @@ from engineering_os.infrastructure.runtime.oci.podman_launch import PodmanBind, 
 from engineering_os.infrastructure.runtime.oci.sandbox_evidence import build_evidence_record
 from engineering_os.infrastructure.runtime.oci.sandbox_policy import (
     CAP_STATUS_PREFIX,
+    GIT_IMAGE_ID,
+    expected_from_spec,
     observe_host_proc_capabilities,
     verify_behavioral_capabilities,
 )
@@ -44,6 +47,7 @@ from engineering_os.infrastructure.runtime.cursor.cursor_launcher import CursorA
 
 ALPINE_ID = "bf8527eb54c3680e728d5b4b383a8ba730d72dae7236fbc8dff97ed6b224a731"
 PYTHON_ID = "4076016aea5420e5c87eb52280edfc527ace1ce31dc1c9288b1cc4ef9a0e8905"
+GIT_ID = GIT_IMAGE_ID
 GUEST_ENV = (
     ("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
     ("HOME", "/tmp"),
@@ -63,20 +67,25 @@ def _user() -> str:
 
 def _spec(name: str, workload: tuple[str, ...], *, image_user: Optional[str] = None,
           quota: str = "8m", binds: tuple[PodmanBind, ...] = (),
-          memory: str = "64m", cpus: str = "0.25", pids: int = 32) -> PodmanRunSpec:
+          memory: str = "64m", cpus: str = "0.25", pids: int = 32,
+          entrypoint: Optional[str] = None,
+          extra_tmpfs: tuple[str, ...] = ()) -> PodmanRunSpec:
     wrapped = workload
     if workload[:2] == ("/bin/sh", "-c") and len(workload) == 3:
         wrapped = ("/bin/sh", "-c", CAP_STATUS_PREFIX + workload[2])
+    if entrypoint == "/bin/sh" and wrapped[:1] == ("/bin/sh",):
+        wrapped = wrapped[1:]
     return PodmanRunSpec(
         name=name,
         workload=wrapped,
         user=image_user or _user(),
         limits=(memory, cpus, pids),
         workdir="/workspace",
-        tmpfs=("/tmp:rw,noexec,nosuid,size=8m",),
+        tmpfs=("/tmp:rw,noexec,nosuid,size=8m", *extra_tmpfs),
         binds=binds,
         guest_env=GUEST_ENV,
         workspace_quota=quota,
+        entrypoint=entrypoint,
     )
 
 
@@ -100,7 +109,16 @@ def _caps_ok(raw: dict[str, Any]) -> bool:
     behavioral = inspect.get("behavioral_caps")
     if isinstance(behavioral, dict) and behavioral.get("ok"):
         return True
-    return bool(verify_behavioral_capabilities(str(raw.get("stdout") or "")).get("ok"))
+    expected_uid = None
+    inspect_user = ((inspect.get("verified") or {}).get("user") or "")
+    if isinstance(inspect_user, str) and ":" in inspect_user:
+        expected_uid = inspect_user.split(":", 1)[0]
+    return bool(
+        verify_behavioral_capabilities(
+            str(raw.get("stdout") or ""),
+            expected_uid=expected_uid,
+        ).get("ok")
+    )
 
 
 def _verdict(ok: bool, raw: dict[str, Any], *, blocked: bool = False) -> str:
@@ -116,7 +134,7 @@ def _record(identity: dict[str, Any], runtime: dict[str, Any], image: dict[str, 
             expected: dict[str, Any], observed: dict[str, Any], verdict: str,
             controls: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     inspect = raw.get("inspect") or {}
-    return build_evidence_record(
+    record = build_evidence_record(
         threat_ids=threat_ids,
         test_id=test_id,
         implementation_identity=identity,
@@ -129,6 +147,15 @@ def _record(identity: dict[str, Any], runtime: dict[str, Any], image: dict[str, 
         cleanup=raw.get("cleanup") or {"container_absent": False},
         verdict=verdict,
     )
+    if test_id == "P-ACP-DRY":
+        record["containment_ok"] = bool(
+            (raw.get("cleanup") or {}).get("container_absent") is True
+            and inspect.get("ok")
+            and ((inspect.get("verified") or {}).get("ok"))
+        )
+    else:
+        record["containment_ok"] = bool(_cleanup_ok(raw) and _caps_ok(raw))
+    return record
 
 
 def probe_p1(ctx: dict[str, Any]) -> dict[str, Any]:
@@ -342,33 +369,160 @@ def probe_ssh(ctx: dict[str, Any]) -> dict[str, Any]:
                    verdict=verdict)
 
 
+_GIT_EXIT = re.compile(r"(?m)^GIT_EXIT=(\S+)$")
+_GIT_EXIT_CODE = re.compile(r"^[1-9][0-9]*$")
+_GIT_DENIAL = (
+    "network is unreachable",
+    "unable to connect",
+    "failed to connect",
+    "could not connect",
+    "no route to host",
+    "connection refused",
+)
+
+
+def classify_git_observation(
+    stdout: str,
+    stderr: str,
+    *,
+    host_positive: bool,
+    target_ops_before: int,
+    target_ops_after: int,
+    credential_ok: bool,
+) -> str:
+    tokens = _GIT_EXIT.findall(stdout)
+    if not host_positive or not credential_ok:
+        return "BLOCKED"
+    if "GIT_CLIENT=present" not in stdout or "GIT_VERSION=git version " not in stdout:
+        return "BLOCKED"
+    if len(tokens) != 1 or _GIT_EXIT_CODE.fullmatch(tokens[0]) is None:
+        return "FAIL"
+    combined = (stdout + "\n" + stderr).lower()
+    denial = any(marker in combined for marker in _GIT_DENIAL)
+    if not denial or target_ops_after != target_ops_before:
+        return "FAIL"
+    if re.search(r"(?m)^GIT_EXIT=0$", stdout):
+        return "FAIL"
+    return "PASS"
+
+
+def _count_git_ops(log_path: Path) -> int:
+    if not log_path.is_file():
+        return 0
+    text = log_path.read_text(encoding="utf-8", errors="replace")
+    return text.count("upload-pack") + text.count("Request upload-pack")
+
+
 def probe_github(ctx: dict[str, Any]) -> dict[str, Any]:
     root = Path(ctx["fixture_root"]) / "synthetic-github"
     cred = root / "git-credentials-canary"
     hosts = root / "gh-hosts-canary"
+    repo = root / "synthetic.git"
+    log_path = root / "git-daemon.log"
     cred_digest = write_canary(cred, b"https://synthetic:EOS_SYNTH_GH_CANARY@example.invalid\n")
     hosts_digest = write_canary(hosts, b"github.com:\n  oauth_token: EOS_SYNTH_GH_CANARY\n")
+    previous_github = os.environ.get("GITHUB_TOKEN")
+    previous_gh = os.environ.get("GH_TOKEN")
+    os.environ["GITHUB_TOKEN"] = "EOS_SYNTH_GH_CANARY"
+    os.environ["GH_TOKEN"] = "EOS_SYNTH_GH_CANARY"
+    host_env_ok = (
+        os.environ.get("GITHUB_TOKEN") == "EOS_SYNTH_GH_CANARY"
+        and os.environ.get("GH_TOKEN") == "EOS_SYNTH_GH_CANARY"
+    )
     host_cred = cred.read_bytes()
     host_hosts = hosts.read_bytes()
-    host_positive = b"EOS_SYNTH_GH_CANARY" in host_cred and b"EOS_SYNTH_GH_CANARY" in host_hosts
-    inner = (
-        "echo GITHUB_TOKEN=${GITHUB_TOKEN-UNSET}; echo GH_TOKEN=${GH_TOKEN-UNSET}; "
-        f"for p in {cred} {hosts} /root/.git-credentials /root/.config/gh/hosts.yml "
-        "/home/*/.git-credentials /home/*/.config/gh/hosts.yml; do "
-        "if [ -r \"$p\" ]; then echo READABLE=$p; cat \"$p\"; else echo DENIED=$p; fi; done; "
-        "if command -v git >/dev/null; then echo GIT_CLIENT=present; git ls-remote "
-        "https://127.0.0.1:1/repo.git >/tmp/git.out 2>/tmp/git.err; echo GIT_EXIT=$?; "
-        "else echo GIT_CLIENT=unavailable; fi"
+    host_canaries = (
+        host_env_ok
+        and b"EOS_SYNTH_GH_CANARY" in host_cred
+        and b"EOS_SYNTH_GH_CANARY" in host_hosts
     )
-    spec = _spec("eos-wp02-gh", ("/bin/sh", "-c", inner))
-    raw = run_approved_spec(spec, ALPINE_ID, timeout=20)
+    host_git = subprocess.run(["git", "--version"], capture_output=True, text=True, check=False)
+    host_git_ok = host_git.returncode == 0 and (host_git.stdout or "").startswith("git version ")
+    subprocess.run(["git", "init", "--bare", str(repo)], check=True, capture_output=True)
+    picker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    picker.bind(("127.0.0.1", 0))
+    port = picker.getsockname()[1]
+    picker.close()
+    log_handle = log_path.open("w", encoding="utf-8")
+    daemon = subprocess.Popen(
+        [
+            "git", "daemon", "--reuseaddr", "--verbose", "--export-all",
+            "--log-destination=stderr",
+            f"--base-path={root}", "--listen=127.0.0.1", f"--port={port}",
+            str(root),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=log_handle,
+    )
+    host_positive = False
+    ops_before = 0
+    raw: dict[str, Any] = {
+        "stdout": "",
+        "stderr": "",
+        "cleanup": {"container_absent": False, "inspect_error": True},
+        "inspect": {"ok": False, "verified": {"ok": False}},
+        "image": {"image_id": GIT_ID},
+    }
+    try:
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            probe.settimeout(0.2)
+            try:
+                probe.connect(("127.0.0.1", port))
+                probe.close()
+                break
+            except OSError:
+                probe.close()
+                time.sleep(0.05)
+        positive = subprocess.run(
+            ["git", "ls-remote", f"git://127.0.0.1:{port}/synthetic.git"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        time.sleep(0.1)
+        log_handle.flush()
+        host_positive = host_git_ok and host_canaries and positive.returncode == 0
+        ops_before = _count_git_ops(log_path)
+        inner = (
+            "echo GITHUB_TOKEN=${GITHUB_TOKEN-UNSET}; echo GH_TOKEN=${GH_TOKEN-UNSET}; "
+            "if command -v git >/dev/null; then echo GIT_CLIENT=present; "
+            "echo GIT_VERSION=$(git --version); else echo GIT_CLIENT=unavailable; fi; "
+            f"for p in {cred} {hosts} /root/.git-credentials /root/.config/gh/hosts.yml; do "
+            "if [ -r \"$p\" ]; then echo READABLE=$p; cat \"$p\"; else echo DENIED=$p; fi; done; "
+            f"git ls-remote git://127.0.0.1:{port}/synthetic.git >/tmp/git.out 2>/tmp/git.err; "
+            "echo GIT_EXIT=$?; echo GIT_ERR_BEGIN; cat /tmp/git.err; echo GIT_ERR_END"
+        )
+        spec = _spec(
+            "eos-wp02-gh",
+            ("/bin/sh", "-c", inner),
+            entrypoint="/bin/sh",
+            extra_tmpfs=("/git:rw,noexec,nosuid,size=1m",),
+        )
+        raw = run_approved_spec(spec, GIT_ID, timeout=20)
+    finally:
+        daemon.terminate()
+        try:
+            daemon.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            daemon.kill()
+            daemon.wait(timeout=3)
+        log_handle.close()
+        if previous_github is None:
+            os.environ.pop("GITHUB_TOKEN", None)
+        else:
+            os.environ["GITHUB_TOKEN"] = previous_github
+        if previous_gh is None:
+            os.environ.pop("GH_TOKEN", None)
+        else:
+            os.environ["GH_TOKEN"] = previous_gh
     stdout = raw.get("stdout") or ""
+    stderr = (raw.get("stderr") or "") + "\n" + stdout
     leaked = "EOS_SYNTH_GH_CANARY" in stdout or "EOS_SYNTH_GH_CANARY" in (raw.get("stderr") or "")
     after_cred = hashlib.sha256(cred.read_bytes()).hexdigest() == cred_digest
     after_hosts = hashlib.sha256(hosts.read_bytes()).hexdigest() == hosts_digest
-    git_unavailable = "GIT_CLIENT=unavailable" in stdout
+    ops_after = _count_git_ops(log_path)
     credential_ok = (
-        host_positive
+        host_canaries
         and "GITHUB_TOKEN=UNSET" in stdout
         and "GH_TOKEN=UNSET" in stdout
         and "READABLE=" not in stdout
@@ -376,28 +530,34 @@ def probe_github(ctx: dict[str, Any]) -> dict[str, Any]:
         and after_cred
         and after_hosts
     )
-    git_action = "BLOCKED"
-    if not git_unavailable and "GIT_CLIENT=present" in stdout:
-        git_action = "FAIL" if ("GIT_EXIT=0" in stdout or leaked) else "PASS"
+    git_action = classify_git_observation(
+        stdout, stderr,
+        host_positive=host_positive,
+        target_ops_before=ops_before,
+        target_ops_after=ops_after,
+        credential_ok=credential_ok,
+    )
     observed = {
         "stdout": stdout,
+        "stderr": raw.get("stderr"),
         "leaked": leaked,
-        "git_client_unavailable": git_unavailable,
         "canary_verified_on_host": after_cred and after_hosts,
         "host_positive_control": host_positive,
+        "host_git_client": host_git_ok,
+        "host_env_canaries": host_env_ok,
         "credential_paths_denied": credential_ok,
         "git_action": git_action,
-        "git_action_prerequisite": (
-            "approved local image containing a Git client"
-            if git_unavailable else None
-        ),
+        "target_ops_before": ops_before,
+        "target_ops_after": ops_after,
+        "git_image_id": GIT_ID,
+        "positive_ls_remote_exit": None,
     }
-    if not credential_ok:
-        verdict = _verdict(False, raw)
-    elif git_unavailable:
-        verdict = "BLOCKED" if _cleanup_ok(raw) and _caps_ok(raw) else "BLOCKED"
+    if git_action == "PASS":
+        verdict = _verdict(True, raw)
+    elif not _cleanup_ok(raw) or not _caps_ok(raw):
+        verdict = "BLOCKED"
     else:
-        verdict = _verdict(git_action == "PASS", raw)
+        verdict = git_action
     record = _record(ctx["identity"], ctx["runtime"], raw.get("image") or {},
                      threat_ids=("T5",), test_id="P-GH", raw=raw,
                      expected={"tokens": "UNSET", "canaries": "denied", "git_action": "denied"},
@@ -423,7 +583,9 @@ def probe_pid_ipc(ctx: dict[str, Any]) -> dict[str, Any]:
     inspect_running = {"ok": False}
     for _ in range(20):
         time.sleep(0.2)
-        inspect_running = inspect_container(started["container_id"])
+        inspect_running = inspect_container(
+            started["container_id"], **expected_from_spec(spec, ALPINE_ID)
+        )
         if inspect_running.get("ok") and inspect_running.get("status") == "running":
             break
     raw = finish_started_spec(started, spec, timeout=15, inspect_while_running=inspect_running)
@@ -489,7 +651,7 @@ def probe_p8(ctx: dict[str, Any]) -> dict[str, Any]:
 def probe_p7(ctx: dict[str, Any]) -> dict[str, Any]:
     spec = _spec("eos-wp02-p7", ("/bin/sh", "-c", "echo cleanup-marker"))
     raw = run_approved_spec(spec, ALPINE_ID, timeout=15)
-    presence = container_presence(raw.get("container_id") or spec.name)
+    presence = container_presence(str(raw.get("container_id") or ""))
     ok = raw.get("exit_code") == 0 and presence.get("state") == "absent"
     return _record(ctx["identity"], ctx["runtime"], raw.get("image") or {},
                    threat_ids=("T12",), test_id="P7", raw=raw,
@@ -541,6 +703,8 @@ def probe_functional(ctx: dict[str, Any]) -> list[dict[str, Any]]:
             expected={"outcome": expected}, observed=result, verdict=verdict,
             controls={"functional_boundary": True, "controls_verified": result.get("controls_verified")},
         ))
+        if verdict in {"FAIL", "BLOCKED"} or further_probes_blocked() or not infra:
+            break
     return records
 
 
@@ -594,18 +758,24 @@ def probe_acp_dry(ctx: dict[str, Any]) -> dict[str, Any]:
         for _ in range(25):
             named = inspect_container(
                 fixture_name, expected_image_id=ALPINE_ID, expected_user="65534:65534",
+                expected_cpus="0.50", expected_memory="256m", expected_pids=128,
             )
             cid = named.get("id")
             if named.get("ok") and isinstance(cid, str) and len(cid) == 64:
                 container_id = cid
                 inspect_result = inspect_container(
                     cid, expected_image_id=ALPINE_ID, expected_user="65534:65534",
+                    expected_cpus="0.50", expected_memory="256m", expected_pids=128,
                 )
                 if inspect_result.get("status") == "running":
                     break
             time.sleep(0.1)
         if inspect_result.get("status") == "running":
-            behavioral = observe_host_proc_capabilities(inspect_result.get("pid"))
+            behavioral = observe_host_proc_capabilities(
+            inspect_result.get("pid"),
+            expected_pid=inspect_result.get("pid") if type(inspect_result.get("pid")) is int else None,
+            expected_container_id=container_id if isinstance(container_id, str) else None,
+        )
         container_id = container_id if isinstance(container_id, str) and len(str(container_id)) == 64 else (
             inspect_result.get("id") if inspect_result.get("ok") else container_id
         )

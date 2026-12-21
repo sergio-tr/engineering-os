@@ -24,9 +24,10 @@ from engineering_os.infrastructure.runtime.oci.podman_executor import (  # noqa:
     require_owner_execution_gates,
 )
 from engineering_os.infrastructure.runtime.oci.sandbox_evidence import (  # noqa: E402
+    build_evidence_record,
     validate_evidence_record,
 )
-from engineering_os.infrastructure.runtime.oci.sandbox_policy import EVIDENCE_SCHEMA  # noqa: E402
+from engineering_os.infrastructure.runtime.oci.sandbox_policy import EVIDENCE_SCHEMA, GIT_IMAGE_ID  # noqa: E402
 from engineering_os.infrastructure.runtime.oci.sandbox_probes import (  # noqa: E402
     CATALOG,
     MANDATORY_TEST_IDS,
@@ -159,6 +160,7 @@ def main(argv: list[str] | None = None) -> int:
     images = {
         "alpine": image_identity("bf8527eb54c3680e728d5b4b383a8ba730d72dae7236fbc8dff97ed6b224a731"),
         "python": image_identity("4076016aea5420e5c87eb52280edfc527ace1ce31dc1c9288b1cc4ef9a0e8905"),
+        "git": image_identity(GIT_IMAGE_ID),
     }
     write_exclusive(
         evidence_dir / "runtime-identity.json",
@@ -174,7 +176,23 @@ def main(argv: list[str] | None = None) -> int:
             if further_probes_blocked():
                 stopped = "cleanup_unverified"
                 break
-            record = probe(ctx)
+            try:
+                record = probe(ctx)
+            except Exception as exc:
+                record = build_evidence_record(
+                    threat_ids=("T12",),
+                    test_id=test_id,
+                    implementation_identity=identity,
+                    runtime=runtime,
+                    image={"image_id": "unknown"},
+                    effective_controls={"probe_exception": True},
+                    expected={"completed": True},
+                    observed={"error": type(exc).__name__, "fabricated": False},
+                    exit_code=None,
+                    cleanup={"container_absent": False, "inspect_error": True},
+                    verdict="BLOCKED",
+                )
+                record["containment_ok"] = False
             problems = validate_evidence_record(record)
             if problems:
                 record = dict(record)
@@ -188,6 +206,7 @@ def main(argv: list[str] | None = None) -> int:
             cleanup = record.get("cleanup") or {}
             if (
                 record.get("verdict") == "FAIL"
+                or record.get("containment_ok") is False
                 or further_probes_blocked()
                 or cleanup.get("container_absent") is not True
                 or cleanup.get("inspect_error")
@@ -195,7 +214,24 @@ def main(argv: list[str] | None = None) -> int:
                 stopped = "containment_or_cleanup_failure"
                 break
         if stopped is None:
-            for record in probe_functional(ctx):
+            try:
+                functional_records = probe_functional(ctx)
+            except Exception as exc:
+                functional_records = [build_evidence_record(
+                    threat_ids=("T12",),
+                    test_id="P-FUNC-success",
+                    implementation_identity=identity,
+                    runtime=runtime,
+                    image={"image_id": "unknown"},
+                    effective_controls={"probe_exception": True},
+                    expected={"completed": True},
+                    observed={"error": type(exc).__name__, "fabricated": False},
+                    exit_code=None,
+                    cleanup={"container_absent": False, "inspect_error": True},
+                    verdict="BLOCKED",
+                )]
+                functional_records[0]["containment_ok"] = False
+            for record in functional_records:
                 problems = validate_evidence_record(record)
                 if problems:
                     record = dict(record)

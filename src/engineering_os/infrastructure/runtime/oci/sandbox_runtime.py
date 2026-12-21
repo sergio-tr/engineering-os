@@ -7,6 +7,7 @@ from typing import Any, Mapping, Optional, Sequence
 import json
 import os
 import platform
+import re
 import subprocess
 import tempfile
 
@@ -26,12 +27,15 @@ from engineering_os.infrastructure.runtime.oci.podman_launch import (
 )
 from engineering_os.infrastructure.runtime.oci.sandbox_capture import capture_bounded_process
 from engineering_os.infrastructure.runtime.oci.sandbox_policy import (
+    expected_from_spec,
     observe_host_proc_capabilities,
     verify_created_controls,
+    verify_inspected_controls,
 )
 
 
 OUTPUT_LIMIT = 64 * 1024
+_CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 _CLEANUP_HOLD = False
 
 
@@ -74,9 +78,11 @@ def require_rootless() -> dict[str, Any]:
     return {"rootless": True}
 
 
-def container_presence(name_or_id: str) -> dict[str, Any]:
+def container_presence(container_id: str) -> dict[str, Any]:
+    if not _CONTAINER_ID.fullmatch(container_id):
+        return {"state": "inspect_error", "error": "invalid_container_id", "present": None}
     try:
-        completed = _run(["podman", "container", "exists", name_or_id], timeout=10)
+        completed = _run(["podman", "container", "exists", container_id], timeout=10)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"state": "inspect_error", "error": type(exc).__name__, "present": None}
     if completed.returncode == 0:
@@ -91,9 +97,11 @@ def container_presence(name_or_id: str) -> dict[str, Any]:
     }
 
 
-def inspect_container(name_or_id: str, **expected: Any) -> dict[str, Any]:
+def inspect_container(container_id: str, **expected: Any) -> dict[str, Any]:
+    if not _CONTAINER_ID.fullmatch(container_id) and not container_id.startswith("eos-"):
+        return {"ok": False, "error": "invalid_container_identity"}
     try:
-        completed = _run(["podman", "inspect", name_or_id, "--format", "json"], timeout=15)
+        completed = _run(["podman", "inspect", container_id, "--format", "json"], timeout=15)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"ok": False, "error": type(exc).__name__}
     if completed.returncode != 0:
@@ -108,18 +116,28 @@ def inspect_container(name_or_id: str, **expected: Any) -> dict[str, Any]:
         payload = payload[0]
     if not isinstance(payload, dict):
         return {"ok": False, "error": "inspect_payload_invalid"}
-    verified = verify_created_controls(payload, **expected)
     state = payload.get("State") if isinstance(payload.get("State"), dict) else {}
+    status = state.get("Status")
+    if status in {None, "created", "configured"}:
+        verified = verify_created_controls(payload, **expected)
+    else:
+        verified = verify_inspected_controls(payload, **expected)
     pid = state.get("Pid")
     behavioral = None
+    observed_id = payload.get("Id")
     if state.get("Status") == "running" and type(pid) is int and pid > 1:
-        behavioral = observe_host_proc_capabilities(pid)
+        link_id = observed_id if isinstance(observed_id, str) else container_id
+        behavioral = observe_host_proc_capabilities(
+            pid, expected_pid=pid, expected_container_id=link_id if _CONTAINER_ID.fullmatch(str(link_id)) else None,
+        )
+    if isinstance(observed_id, str) and _CONTAINER_ID.fullmatch(container_id) and observed_id != container_id:
+        return {"ok": False, "error": "container_identity_mismatch"}
     return {
         "ok": True,
         "payload": payload,
         "verified": verified,
         "behavioral_caps": behavioral,
-        "id": payload.get("Id"),
+        "id": observed_id,
         "name": str(payload.get("Name") or "").lstrip("/"),
         "pid": pid,
         "status": state.get("Status"),
@@ -155,16 +173,18 @@ def image_identity(image_id: str) -> dict[str, Any]:
     return {"image_id": image.image_id, "manifest_digest": image.manifest_digest}
 
 
-def remove_container(name_or_id: str, *, force: bool = False) -> dict[str, Any]:
-    argv = ["podman", "rm"]
+def remove_container(container_id: str, *, force: bool = False) -> dict[str, Any]:
+    if not _CONTAINER_ID.fullmatch(container_id):
+        return {"removed": False, "error": "invalid_container_id"}
+    argv = ["podman", "rm", "-v"]
     if force:
         argv.append("-f")
-    argv.append(name_or_id)
+    argv.append(container_id)
     try:
         completed = _run(argv, timeout=20)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"removed": False, "error": type(exc).__name__}
-    presence = container_presence(name_or_id)
+    presence = container_presence(container_id)
     return {
         "removed": completed.returncode == 0 and presence.get("state") == "absent",
         "returncode": completed.returncode,
@@ -174,35 +194,64 @@ def remove_container(name_or_id: str, *, force: bool = False) -> dict[str, Any]:
     }
 
 
-def _cleanup_owned(container_id: str, name: str) -> dict[str, Any]:
+def _discover_owned(name: str) -> dict[str, Any]:
+    inspected = inspect_container(name)
+    container_id = inspected.get("id")
+    if inspected.get("ok") and isinstance(container_id, str) and _CONTAINER_ID.fullmatch(container_id):
+        if inspected.get("name") == name:
+            return {"state": "present", "container_id": container_id}
+        return {"state": "inspect_error", "error": "name_identity_mismatch"}
+    if inspected.get("error") == "inspect_rc_nonzero":
+        return {"state": "absent"}
+    return {"state": "inspect_error", "error": inspected.get("error")}
+
+
+def _cleanup_owned(container_id: Optional[str], name: str) -> dict[str, Any]:
     cleanup = {
         "container_id": container_id,
         "container_absent": False,
         "inspect_error": False,
         "force": False,
+        "unresolved": False,
     }
-    target = container_id or name
-    presence = container_presence(target)
+    owned = container_id if isinstance(container_id, str) and _CONTAINER_ID.fullmatch(container_id) else None
+    if owned is None:
+        discovered = _discover_owned(name)
+        cleanup["discovered_by_name"] = discovered.get("state") == "present"
+        if discovered.get("state") == "absent":
+            cleanup["container_absent"] = True
+            return cleanup
+        if discovered.get("state") != "present":
+            cleanup["unresolved"] = True
+            cleanup["inspect_error"] = True
+            _hold_further_probes()
+            return cleanup
+        owned = discovered.get("container_id")
+        cleanup["container_id"] = owned
+    if not isinstance(owned, str) or not _CONTAINER_ID.fullmatch(owned):
+        cleanup["unresolved"] = True
+        cleanup["inspect_error"] = True
+        _hold_further_probes()
+        return cleanup
+    presence = container_presence(owned)
     if presence.get("state") == "present":
-        removed = remove_container(target, force=False)
+        removed = remove_container(owned, force=False)
         if not removed.get("removed"):
-            _run(["podman", "stop", "-t", "2", target], timeout=10)
-            removed = remove_container(target, force=True)
+            try:
+                _run(["podman", "kill", owned], timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                cleanup["kill_failed"] = True
+            removed = remove_container(owned, force=True)
             cleanup["force"] = True
         cleanup.update(removed)
     elif presence.get("state") == "inspect_error":
         cleanup["inspect_error"] = True
-    after_id = container_presence(container_id) if container_id else {"state": "inspect_error"}
-    after_name = container_presence(name)
+    after_id = container_presence(owned)
     cleanup["presence_after"] = after_id
-    cleanup["presence_after_name"] = after_name
-    cleanup["container_absent"] = after_id.get("state") == "absent" and after_name.get("state") == "absent"
-    cleanup["inspect_error"] = bool(
-        cleanup.get("inspect_error")
-        or after_id.get("state") == "inspect_error"
-        or after_name.get("state") == "inspect_error"
-    )
+    cleanup["container_absent"] = after_id.get("state") == "absent"
+    cleanup["inspect_error"] = bool(cleanup.get("inspect_error") or after_id.get("state") == "inspect_error")
     if not cleanup["container_absent"] or cleanup["inspect_error"]:
+        cleanup["unresolved"] = True
         _hold_further_probes()
     return cleanup
 
@@ -214,46 +263,48 @@ def _create_verified(spec: PodmanRunSpec, image_id: str) -> dict[str, Any]:
     image = LocalPodmanImage.verify(image_id, inspect_podman_image(image_id))
     argv = spec.create_argv(image.image_id)
     ApprovedPodmanLaunch(spec, image).verify_create(argv)
-    before = container_presence(spec.name)
-    if before.get("state") != "absent":
+    before = inspect_container(spec.name)
+    if before.get("ok"):
         raise PodmanLaunchError("container_name_collision_or_unverified")
+    created_id: Optional[str] = None
     try:
         created = _run(argv, timeout=30)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise PodmanLaunchError("container_create_failed") from exc
-    container_id = (created.stdout or "").strip()
-    if created.returncode != 0 or len(container_id) != 64:
-        raise PodmanLaunchError("container_create_failed")
-    inspect_result = inspect_container(
-        container_id,
-        expected_user=spec.user,
-        expected_image_id=image.image_id,
-        expected_memory=spec.limits[0],
-        expected_pids=spec.limits[2],
-    )
-    verified = inspect_result.get("verified") or {}
-    if not inspect_result.get("ok") or not verified.get("ok"):
-        _cleanup_owned(container_id, spec.name)
-        raise PodmanLaunchError("mandatory_control_unverified")
-    return {
-        "argv": argv,
-        "image": {"image_id": image.image_id, "manifest_digest": image.manifest_digest},
-        "container_id": container_id,
-        "inspect_created": inspect_result,
-        "spec": spec,
-    }
+        raw_id = (created.stdout or "").strip()
+        if created.returncode != 0 or not _CONTAINER_ID.fullmatch(raw_id):
+            discovered = _discover_owned(spec.name)
+            created_id = discovered.get("container_id") if discovered.get("state") == "present" else None
+            raise PodmanLaunchError("container_create_failed")
+        created_id = raw_id
+        inspect_result = inspect_container(created_id, **expected_from_spec(spec, image.image_id))
+        verified = inspect_result.get("verified") or {}
+        if not inspect_result.get("ok") or not verified.get("ok"):
+            raise PodmanLaunchError("mandatory_control_unverified")
+        return {
+            "argv": argv,
+            "image": {"image_id": image.image_id, "manifest_digest": image.manifest_digest},
+            "container_id": created_id,
+            "inspect_created": inspect_result,
+            "spec": spec,
+        }
+    except Exception:
+        _cleanup_owned(created_id, spec.name)
+        raise
 
 
 def start_approved_spec(spec: PodmanRunSpec, image_id: str) -> dict[str, Any]:
     created = _create_verified(spec, image_id)
     start_argv = spec.start_argv(created["container_id"])
-    proc = subprocess.Popen(
-        start_argv,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=podman_host_env(),
-    )
+    try:
+        proc = subprocess.Popen(
+            start_argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=podman_host_env(),
+        )
+    except OSError as exc:
+        _cleanup_owned(created["container_id"], spec.name)
+        raise PodmanLaunchError("container_start_failed") from exc
     return {**created, "proc": proc, "start_argv": start_argv}
 
 
@@ -267,13 +318,46 @@ def finish_started_spec(
 ) -> dict[str, Any]:
     proc = started["proc"]
     container_id = str(started.get("container_id") or "")
-    captured = capture_bounded_process(proc, timeout=timeout, output_limit=output_limit)
-    inspect_result = inspect_while_running or started.get("inspect_created") or inspect_container(container_id or spec.name)
-    if captured.get("output_overflow") or captured.get("timed_out") or captured.get("read_error"):
-        _run(["podman", "kill", container_id or spec.name], timeout=10)
-    cleanup = _cleanup_owned(container_id, spec.name)
-    stdout = captured["stdout"].decode("utf-8", "replace")
-    stderr = captured["stderr"].decode("utf-8", "replace")
+    captured: dict[str, Any] = {}
+    inspect_result: Mapping[str, Any] = {}
+    cleanup: dict[str, Any] = {"container_absent": False, "unresolved": True}
+    try:
+        captured = capture_bounded_process(proc, timeout=timeout, output_limit=output_limit)
+        post = inspect_container(
+            container_id,
+            **expected_from_spec(spec, str((started.get("image") or {}).get("image_id") or "")),
+        )
+        inspect_result = inspect_while_running or post
+        if captured.get("output_overflow") or captured.get("timed_out") or captured.get("read_error"):
+            if _CONTAINER_ID.fullmatch(container_id):
+                try:
+                    _run(["podman", "kill", container_id], timeout=10)
+                except (OSError, subprocess.TimeoutExpired):
+                    captured["kill_failed"] = True
+            else:
+                captured["kill_failed"] = True
+    except Exception as exc:
+        captured = {
+            "stdout": b"",
+            "stderr": b"",
+            "exit_code": None,
+            "timed_out": False,
+            "output_overflow": False,
+            "output_truncated": False,
+            "read_error": type(exc).__name__,
+            "retained_bytes": 0,
+        }
+        inspect_result = {"ok": False, "error": type(exc).__name__}
+    finally:
+        cleanup = _cleanup_owned(container_id, spec.name)
+    stdout_b = captured.get("stdout") or b""
+    stderr_b = captured.get("stderr") or b""
+    if isinstance(stdout_b, str):
+        stdout = stdout_b
+        stderr = stderr_b if isinstance(stderr_b, str) else ""
+    else:
+        stdout = stdout_b.decode("utf-8", "replace")
+        stderr = stderr_b.decode("utf-8", "replace")
     return {
         "argv": started.get("start_argv") or started.get("argv"),
         "create_argv": started.get("argv"),
@@ -291,6 +375,13 @@ def finish_started_spec(
         "cleanup": cleanup,
         "image": started["image"],
         "further_probes_blocked": further_probes_blocked(),
+        "containment_ok": bool(
+            (inspect_result or {}).get("ok")
+            and ((inspect_result or {}).get("verified") or {}).get("ok")
+            and cleanup.get("container_absent") is True
+            and not cleanup.get("inspect_error")
+            and not cleanup.get("unresolved")
+        ),
     }
 
 
@@ -302,7 +393,11 @@ def run_approved_spec(
     output_limit: int = OUTPUT_LIMIT,
 ) -> dict[str, Any]:
     started = start_approved_spec(spec, image_id)
-    return finish_started_spec(started, spec, timeout=timeout, output_limit=output_limit)
+    try:
+        return finish_started_spec(started, spec, timeout=timeout, output_limit=output_limit)
+    except Exception:
+        _cleanup_owned(started.get("container_id"), spec.name)
+        raise
 
 
 def disposable_dir(prefix: str) -> tempfile.TemporaryDirectory[str]:

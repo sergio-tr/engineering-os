@@ -107,6 +107,10 @@ def validate_evidence_record(record: Mapping[str, Any]) -> list[str]:
             problems.append("pass_from_unavailable")
         if isinstance(observed, Mapping) and observed.get("fabricated"):
             problems.append("pass_from_fabricated")
+        if isinstance(observed, Mapping) and observed.get("git_action") not in {None, "PASS"}:
+            problems.append("pass_without_git_denial")
+        if isinstance(observed, Mapping) and observed.get("git_client_unavailable"):
+            problems.append("pass_from_unavailable_git")
         controls = record.get("effective_controls")
         if not isinstance(controls, Mapping) or not controls:
             problems.append("pass_without_controls")

@@ -95,6 +95,8 @@ CAP_STATUS_PREFIX = (
     "awk '/^CapEff:|^CapBnd:|^CapPrm:|^CapInh:|^CapAmb:|^NoNewPrivs:|^Uid:/{print}' "
     "/proc/self/status; "
 )
+GIT_IMAGE_ID = "4e424dd632d57abba85c8d0a8467b85513e1a3e5daff1aedc045fb11a69b38eb"
+GIT_IMAGE_DIGEST = "sha256:722ae3d0512ccb8e44e3385f97e1e5714300cc08948250181e9213711d4dd17e"
 
 
 @dataclass(frozen=True)
@@ -188,6 +190,22 @@ def parse_memory_bytes(value: str) -> int:
     return int(value)
 
 
+def parse_tmpfs_size_bytes(options: str) -> Optional[int]:
+    if not isinstance(options, str) or "size=" not in options:
+        return None
+    size = options.split("size=", 1)[1].split(",", 1)[0]
+    try:
+        return parse_memory_bytes(size)
+    except Exception:
+        return None
+
+
+def nano_cpus_for(cpus: str) -> int:
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", cpus) or float(cpus) <= 0:
+        raise _launch_error("invalid_launch_resource_limits")
+    return int(float(cpus) * 1_000_000_000)
+
+
 def normalize_inspect_user(user: object) -> Optional[str]:
     if not isinstance(user, str):
         return None
@@ -267,6 +285,12 @@ def verify_inspected_controls(
     expected_image_id: Optional[str] = None,
     expected_memory: Optional[str] = None,
     expected_pids: Optional[int] = None,
+    expected_cpus: Optional[str] = None,
+    expected_tmpfs: Optional[Mapping[str, str]] = None,
+    expected_binds: Optional[Sequence[Mapping[str, Any]]] = None,
+    expected_env: Optional[Sequence[tuple[str, str]]] = None,
+    expected_shm_bytes: Optional[int] = None,
+    require_populated_mounts: bool = True,
 ) -> dict[str, Any]:
     """Verify typed inspect observations. Does not treat missing fields as defaults."""
     if not isinstance(payload, Mapping):
@@ -298,9 +322,12 @@ def verify_inspected_controls(
     bounding = payload.get("BoundingCaps")
     mounts = payload.get("Mounts") if isinstance(payload.get("Mounts"), list) else None
 
-    cpu_ok = (type(nano_cpus) is int and nano_cpus > 0) or (
-        type(cpu_quota) is int and cpu_quota > 0
-    )
+    if expected_cpus is not None:
+        cpu_ok = type(nano_cpus) is int and nano_cpus == nano_cpus_for(expected_cpus)
+    else:
+        cpu_ok = (type(nano_cpus) is int and nano_cpus > 0) or (
+            type(cpu_quota) is int and cpu_quota > 0
+        )
     security_ok = (
         isinstance(security_opt, list)
         and security_opt == ["no-new-privileges"]
@@ -320,20 +347,11 @@ def verify_inspected_controls(
         memory_ok = memory is not None
     pids_ok = pids_limit is not None and (expected_pids is None or pids_limit == expected_pids)
     swap_ok = memory is not None and type(memory_swap) is int and memory_swap == memory
-    shm_ok = type(shm_size) is int and 0 < shm_size <= MAX_SHM_BYTES
-    tmpfs_ok = (
-        isinstance(tmpfs, dict)
-        and bool(tmpfs)
-        and all(isinstance(opts, str) and "size=" in opts for opts in tmpfs.values())
-    )
-    mount_ok = mounts is not None and not any(
-        isinstance(item, dict)
-        and any(
-            marker in str(item.get("Source", "")) + str(item.get("Destination", ""))
-            for marker in ("docker.sock", "podman.sock")
-        )
-        for item in mounts
-    )
+    expected_shm = MAX_SHM_BYTES if expected_shm_bytes is None else expected_shm_bytes
+    shm_ok = type(shm_size) is int and shm_size == expected_shm
+    tmpfs_ok = _tmpfs_matches(tmpfs, expected_tmpfs)
+    mount_ok = _mounts_match(mounts, expected_binds, require_populated=require_populated_mounts)
+    env_ok = _env_matches(cfg.get("Env"), expected_env)
     cap_set = set(cap_drop or [])
     cap_config_ok = cap_add == [] and (
         cap_drop == ["ALL"] or cap_set == PODMAN_49_CAP_DROP_ALL
@@ -365,6 +383,7 @@ def verify_inspected_controls(
         "shm_limited": shm_ok,
         "tmpfs_sized": tmpfs_ok,
         "mount_boundaries": mount_ok,
+        "guest_env": env_ok,
     }
     missing = [
         name
@@ -393,13 +412,19 @@ def verify_created_controls(
     **expected: Any,
 ) -> dict[str, Any]:
     """Pre-start verification. Effective capability sets are not yet observable."""
+    expected = dict(expected)
+    expected["require_populated_mounts"] = False
     result = verify_inspected_controls(payload, **expected)
     result = dict(result)
     result["prestart"] = True
     return result
 
 
-def verify_behavioral_capabilities(status_text: str) -> dict[str, Any]:
+def verify_behavioral_capabilities(
+    status_text: str,
+    *,
+    expected_uid: Optional[str] = None,
+) -> dict[str, Any]:
     fields = {}
     for line in status_text.splitlines():
         if ":" not in line:
@@ -411,7 +436,9 @@ def verify_behavioral_capabilities(status_text: str) -> dict[str, Any]:
     ok = all(observed[key] == "0000000000000000" for key in required)
     nnp = fields.get("NoNewPrivs")
     uid = fields.get("Uid")
-    uid_ok = uid is None or uid != "0"
+    uid_ok = isinstance(uid, str) and uid.isdigit() and uid != "0"
+    if expected_uid is not None:
+        uid_ok = uid_ok and uid == expected_uid
     return {
         "ok": ok and nnp == "1" and uid_ok,
         "observed": observed,
@@ -420,17 +447,185 @@ def verify_behavioral_capabilities(status_text: str) -> dict[str, Any]:
     }
 
 
-def observe_host_proc_capabilities(pid: object) -> dict[str, Any]:
+def _proc_starttime(pid: int) -> Optional[str]:
+    try:
+        stat = open(f"/proc/{pid}/stat", encoding="utf-8").read()
+    except OSError:
+        return None
+    rparen = stat.rfind(")")
+    if rparen < 0:
+        return None
+    fields = stat[rparen + 2 :].split()
+    return fields[19] if len(fields) > 19 else None
+
+
+def _proc_cgroup(pid: int) -> Optional[str]:
+    try:
+        return open(f"/proc/{pid}/cgroup", encoding="utf-8").read()
+    except OSError:
+        return None
+
+
+def observe_host_proc_capabilities(
+    pid: object,
+    *,
+    expected_pid: Optional[int] = None,
+    expected_container_id: Optional[str] = None,
+) -> dict[str, Any]:
     if type(pid) is not int or pid <= 1:
         return {"ok": False, "error": "invalid_pid"}
+    if expected_pid is not None and pid != expected_pid:
+        return {"ok": False, "error": "pid_mismatch"}
+    start_before = _proc_starttime(pid)
+    if not start_before:
+        return {"ok": False, "error": "starttime_unavailable"}
     path = f"/proc/{pid}/status"
     try:
         text = open(path, encoding="utf-8").read()
     except OSError as exc:
         return {"ok": False, "error": type(exc).__name__}
+    start_after = _proc_starttime(pid)
     result = verify_behavioral_capabilities(text)
     result["source"] = path
+    result["starttime"] = start_before
+    if start_after != start_before:
+        result["ok"] = False
+        result["error"] = "process_identity_changed"
+    host_uid = result.get("uid")
+    if not isinstance(host_uid, str) or not host_uid.isdigit() or host_uid == "0":
+        result["ok"] = False
+        result["error"] = result.get("error") or "invalid_uid"
+    if expected_container_id is not None:
+        cgroup = _proc_cgroup(pid)
+        result["cgroup_linked"] = bool(
+            isinstance(cgroup, str)
+            and (
+                expected_container_id in cgroup
+                or expected_container_id[:12] in cgroup
+            )
+        )
+        if not result["cgroup_linked"]:
+            result["ok"] = False
+            result["error"] = result.get("error") or "container_identity_unlinked"
     return result
+
+
+def _tmpfs_matches(tmpfs: object, expected: Optional[Mapping[str, str]]) -> bool:
+    if not isinstance(tmpfs, dict) or not tmpfs:
+        return False
+    if not all(isinstance(opts, str) and parse_tmpfs_size_bytes(opts) for opts in tmpfs.values()):
+        return False
+    if expected is None:
+        return True
+    if set(expected) != set(tmpfs):
+        return False
+    for path, size in expected.items():
+        observed = parse_tmpfs_size_bytes(str(tmpfs.get(path) or ""))
+        if observed != parse_memory_bytes(size):
+            return False
+    return True
+
+
+def _mounts_match(
+    mounts: object,
+    expected_binds: Optional[Sequence[Mapping[str, Any]]],
+    *,
+    require_populated: bool = True,
+) -> bool:
+    if not isinstance(mounts, list):
+        return False
+    destinations = []
+    bind_destinations = []
+    for item in mounts:
+        if not isinstance(item, dict):
+            return False
+        source = str(item.get("Source", ""))
+        dest = str(item.get("Destination", "") or item.get("destination", ""))
+        if any(marker in source + dest for marker in ("docker.sock", "podman.sock")):
+            return False
+        destinations.append(dest)
+        mtype = str(item.get("Type") or item.get("type") or "")
+        if mtype == "bind":
+            bind_destinations.append(dest)
+        elif mtype in {"volume", "image"}:
+            return False
+    if len(destinations) != len(set(destinations)):
+        return False
+    expected = tuple(expected_binds or ())
+    if not mounts:
+        return (not expected) or (not require_populated)
+    by_dest = {
+        str(item.get("Destination") or item.get("destination")): item
+        for item in mounts
+        if isinstance(item, dict)
+    }
+    expected_targets = {str(bind.get("target")) for bind in expected}
+    if any(dest not in expected_targets for dest in bind_destinations):
+        return False
+    for bind in expected:
+        observed = by_dest.get(str(bind.get("target")))
+        if not isinstance(observed, dict):
+            return not require_populated
+        if str(observed.get("Source") or "") != str(bind.get("source")):
+            return False
+        rw = observed.get("RW")
+        if bind.get("readonly") is True and rw is not False:
+            return False
+        if bind.get("readonly") is False and rw is not True:
+            return False
+        mtype = str(observed.get("Type") or observed.get("type") or "")
+        if mtype and mtype != "bind":
+            return False
+    return True
+
+
+def _env_matches(observed: object, expected: Optional[Sequence[tuple[str, str]]]) -> bool:
+    if observed is None:
+        return expected is None or tuple(expected) == ()
+    if not isinstance(observed, list) or any(not isinstance(item, str) or "=" not in item for item in observed):
+        return False
+    parsed = {}
+    for item in observed:
+        key, _, value = item.partition("=")
+        if key in parsed:
+            return False
+        parsed[key] = value
+    if any(marker in parsed for marker in ("GITHUB_TOKEN", "GH_TOKEN", "SSH_AUTH_SOCK", "EOS_GITHUB_TOKEN")):
+        return False
+    if expected is None:
+        return True
+    return all(parsed.get(key) == value for key, value in expected)
+
+
+def expected_from_spec(spec: Any, image_id: str) -> dict[str, Any]:
+    tmpfs = list(spec.tmpfs or ("/tmp:rw,noexec,nosuid,size=16m",))
+    if spec.workspace_quota is not None:
+        tmpfs = [workspace_tmpfs_option(spec.workspace_quota), *tmpfs]
+    present = {value.split(":", 1)[0] for value in tmpfs}
+    for extra in IMPLICIT_WRITABLE_TMPFS:
+        path = extra.split(":", 1)[0]
+        if path not in present:
+            tmpfs.append(extra)
+    expected_tmpfs = {}
+    for entry in tmpfs:
+        path, _, options = entry.partition(":")
+        size = options.split("size=", 1)[1].split(",", 1)[0]
+        expected_tmpfs[path] = size
+    memory, cpus, pids = spec.limits
+    return {
+        "expected_user": spec.user,
+        "expected_image_id": image_id,
+        "expected_memory": memory,
+        "expected_pids": pids,
+        "expected_cpus": cpus,
+        "expected_tmpfs": expected_tmpfs,
+        "expected_binds": tuple(
+            {"source": mount.source, "target": mount.target, "readonly": mount.readonly}
+            for mount in spec.binds
+        ),
+        "expected_env": spec.guest_env,
+        "expected_shm_bytes": parse_memory_bytes(SHM_SIZE),
+    }
 
 
 def require_verified_controls(result: Mapping[str, Any]) -> None:
